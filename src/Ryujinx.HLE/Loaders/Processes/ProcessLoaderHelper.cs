@@ -316,7 +316,11 @@ namespace Ryujinx.HLE.Loaders.Processes
                     nsoSize = dataEnd;
                 }
 
-                nsoSize = BitUtils.AlignUp<uint>(nsoSize, KPageTableBase.PageSize);
+                uint nsoAlign = preReservedNceMemory != null
+                    ? (uint)Math.Max((ulong)KPageTableBase.PageSize, Ryujinx.Memory.MemoryBlock.GetPageSize())
+                    : (uint)KPageTableBase.PageSize;
+
+                nsoSize = BitUtils.AlignUp<uint>(nsoSize, nsoAlign);
 
                 nsoBase[index] = codeStart + codeSize;
 
@@ -526,34 +530,58 @@ namespace Ryujinx.HLE.Loaders.Processes
                 return process.MemoryManager.SetProcessMemoryPermission(address, size, permission);
             }
 
-            Result result = SetProcessMemoryPermission(textStart, (ulong)image.Text.Length, KMemoryPermission.ReadAndExecute);
-            if (result != Result.Success)
-            {
-                return result;
-            }
-
-            result = SetProcessMemoryPermission(roStart, (ulong)image.Ro.Length, KMemoryPermission.Read);
-            if (result != Result.Success)
-            {
-                return result;
-            }
-
-            result = SetProcessMemoryPermission(dataStart, end - dataStart, KMemoryPermission.ReadAndWrite);
-            if (result != Result.Success)
-            {
-                return result;
-            }
-
             if (process.Context is IArmProcessContext armContext && process.CpuMemory is NceMemoryManager)
             {
+                Result result = SetProcessMemoryPermission(roStart, (ulong)image.Ro.Length, KMemoryPermission.Read);
+                if (result != Result.Success)
+                {
+                    return result;
+                }
+
+                result = SetProcessMemoryPermission(dataStart, end - dataStart, KMemoryPermission.ReadAndWrite);
+                if (result != Result.Success)
+                {
+                    return result;
+                }
+
+                // Patch .text while pages are still rw-, create any mixed-page rw- mirrors,
+                // and transition each code host page rw- -> r-x exactly once (strict W^X safe).
                 if (!armContext.PatchExecutableSegment(textStart, (ulong)image.Text.Length, dataStart))
                 {
                     Logger.Error?.Print(LogClass.Loader, $"MeloSX NCE failed to patch executable segment at 0x{textStart:X16}.");
                     return KernelResult.InvalidMemState;
                 }
-            }
 
-            return Result.Success;
+                result = SetProcessMemoryPermission(textStart, (ulong)image.Text.Length, KMemoryPermission.ReadAndExecute);
+                if (result != Result.Success)
+                {
+                    return result;
+                }
+
+                return Result.Success;
+            }
+            else
+            {
+                Result result = SetProcessMemoryPermission(textStart, (ulong)image.Text.Length, KMemoryPermission.ReadAndExecute);
+                if (result != Result.Success)
+                {
+                    return result;
+                }
+
+                result = SetProcessMemoryPermission(roStart, (ulong)image.Ro.Length, KMemoryPermission.Read);
+                if (result != Result.Success)
+                {
+                    return result;
+                }
+
+                result = SetProcessMemoryPermission(dataStart, end - dataStart, KMemoryPermission.ReadAndWrite);
+                if (result != Result.Success)
+                {
+                    return result;
+                }
+
+                return Result.Success;
+            }
         }
     }
 }

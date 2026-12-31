@@ -4,7 +4,6 @@ using Ryujinx.Common.Logging;
 using Ryujinx.Memory;
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace Ryujinx.Cpu.Nce
@@ -12,8 +11,8 @@ namespace Ryujinx.Cpu.Nce
     /// <summary>
     /// CPU context executing Switch ARM64 NSO code natively on Apple Silicon via MeloSX NCE.
     /// Emits common ARM64 trampolines at the head of <see cref="NceMemoryManager"/>'s 16 MiB patch arena,
-    /// verifies live RX + mixed-page RWX execution on the host before launching guest code,
-    /// and rewrites each loaded .text segment in-place with iOS Mach JIT ownership promotion.
+    /// verifies strict-W^X <c>r-x</c> execution + dual-mapped <c>rw-</c> mirror SIGBUS store emulation
+    /// live before launching guest code, and patches each loaded .text segment in-place.
     /// </summary>
     public sealed unsafe class NceCpuContext : ICpuContext
     {
@@ -60,7 +59,7 @@ namespace Ryujinx.Cpu.Nce
                 throw new InvalidOperationException("Failed to protect NCE common trampoline as executable (RX).");
             }
 
-            // Live RX self-test inside the actual NCE Patch Arena before launching any guest code.
+            // 1. Live RX self-test inside the actual NCE Patch Arena before launching any guest code.
             var rxProbeFn = (delegate* unmanaged[Cdecl]<ulong>)(trampolineVa + (ulong)selfTestOffset);
             ulong rxResult = rxProbeFn();
             if (rxResult != 0x5358UL)
@@ -68,8 +67,8 @@ namespace Ryujinx.Cpu.Nce
                 throw new InvalidOperationException($"NCE Patch Arena RX self-test mismatch (expected 0x5358, got 0x{rxResult:X}).");
             }
 
-            // Live mixed-page RWX self-test (required for 16 KiB host pages sharing Switch .text and .data, e.g. rtld).
-            VerifyMixedPageRwxExecution();
+            // 2. Live strict-W^X dual-mapped RW mirror + SIGBUS store-trap self-test (no RWX ever requested!).
+            VerifyStrictWxDualMirrorTrap();
 
             _enterGuestVa = trampolineVa + (ulong)layout.EnterGuestOffset;
             _commonSvcVa = trampolineVa + (ulong)layout.CommonSvcOffset;
@@ -79,45 +78,74 @@ namespace Ryujinx.Cpu.Nce
             NceConfig.MarkActive(
                 _memory.WindowBase,
                 _memory.WindowSize,
-                $"Active (1:1 VA 0x{_memory.WindowBase:X}, {_memory.WindowSize / (1024 * 1024 * 1024)} GiB)");
+                $"Active (1:1 VA 0x{_memory.WindowBase:X}, {_memory.WindowSize / (1024 * 1024 * 1024)} GiB, W^X)");
 
             Logger.Info?.Print(LogClass.Cpu,
                 $"MeloSX NCE initialized: window=[0x{_memory.WindowBase:X16}..0x{_memory.WindowEnd:X16}), " +
-                $"enter=0x{_enterGuestVa:X16}, svc=0x{_commonSvcVa:X16}, selfTest=RX+RWX OK.");
+                $"enter=0x{_enterGuestVa:X16}, svc=0x{_commonSvcVa:X16}, selfTest=StrictW^X(RX+MirrorTrap) OK.");
         }
 
-        private void VerifyMixedPageRwxExecution()
+        private void VerifyStrictWxDualMirrorTrap()
         {
             ulong pageSize = MemoryBlock.GetPageSize();
             if (!_memory.TryAllocatePatchArena(pageSize, out ulong probeVa, out ulong alignedSize))
             {
-                throw new OutOfMemoryException("Failed to allocate NCE RWX probe page inside patch arena.");
+                throw new OutOfMemoryException("Failed to allocate NCE strict-W^X probe page inside patch arena.");
             }
 
-            uint* words = (uint*)probeVa;
-            words[0] = NceArm64Encoder.EncodeMovz(0, 0x5257, 0); // "RW"
-            words[1] = NceArm64Encoder.EncodeRet();
-
-            if (!_memory.FinalizePatchArenaRange(probeVa, alignedSize, MemoryPermission.ReadWriteExecute))
+            // Create a separate rw- mirror backed by the exact same physical 16 KiB frame BEFORE marking probeVa r-x.
+            if (!NceDarwinSupport.TryCreateRwMirror(probeVa, alignedSize, out ulong rwMirrorVa))
             {
-                throw new InvalidOperationException("Host OS denied RWX protection on Mach JIT page (W^X enforced); falling back to LightningJIT.");
+                throw new InvalidOperationException("Host OS could not create dual-mapped rw- mirror for strict-W^X mixed pages.");
             }
 
-            Logger.Info?.Print(LogClass.Cpu, $"MeloSX NCE verifying mixed-page RWX execution at 0x{probeVa:X16}...");
-
-            var rwxProbeFn = (delegate* unmanaged[Cdecl]<ulong>)probeVa;
-            ulong rwxResult = rwxProbeFn();
-            if (rwxResult != 0x5257UL)
+            try
             {
-                throw new InvalidOperationException($"NCE mixed-page RWX self-test mismatch (expected 0x5257, got 0x{rwxResult:X}).");
+                // Emit a 2-instruction store probe:
+                //   +0: str x0, [x1, #0]
+                //   +4: ret
+                uint* words = (uint*)probeVa;
+                words[0] = NceArm64Encoder.EncodeStrImm64(0, 1, 0);
+                words[1] = NceArm64Encoder.EncodeRet();
+
+                // Protect probeVa strictly r-x (NEVER rwx!).
+                if (!_memory.FinalizePatchArenaRange(probeVa, alignedSize, MemoryPermission.ReadAndExecute))
+                {
+                    throw new InvalidOperationException("Failed to protect NCE strict-W^X probe page as RX.");
+                }
+
+                // Step A: Verify rw- mirror shares physical RAM with r-x probeVa.
+                ulong dataOffset = alignedSize - 16;
+                const ulong DirectSentinel = 0x5358_4D49_5252_4F52UL; // "SXMIRROR"
+                *(ulong*)(rwMirrorVa + dataOffset) = DirectSentinel;
+                if (*(ulong*)(probeVa + dataOffset) != DirectSentinel)
+                {
+                    throw new InvalidOperationException("NCE strict-W^X rw- mirror did not reflect into r-x page.");
+                }
+
+                // Step B: Verify live SIGBUS store trap -> NceDarwinSignalHandler -> NceArm64StoreEmulator -> rwMirror -> PC+=4!
+                _memory.RegisterSelfTestMirror(probeVa, rwMirrorVa);
+                try
+                {
+                    const ulong TrapSentinel = 0x1122_3344_5566_7788UL;
+                    var trapStoreFn = (delegate* unmanaged[Cdecl]<ulong, ulong, void>)probeVa;
+                    trapStoreFn(TrapSentinel, probeVa + dataOffset);
+
+                    ulong observed = *(ulong*)(probeVa + dataOffset);
+                    if (observed != TrapSentinel)
+                    {
+                        throw new InvalidOperationException(
+                            $"NCE strict-W^X store-trap self-test mismatch (expected 0x{TrapSentinel:X16}, got 0x{observed:X16}).");
+                    }
+                }
+                finally
+                {
+                    _memory.UnregisterSelfTestMirror(probeVa);
+                }
             }
-
-            // Also verify writing to data in the same 16 KiB RWX page succeeds without faulting.
-            ulong* dataSlot = (ulong*)(probeVa + pageSize - 16);
-            *dataSlot = 0x5358_4E43_4552_5758UL;
-            if (*dataSlot != 0x5358_4E43_4552_5758UL)
+            finally
             {
-                throw new InvalidOperationException("NCE mixed-page RWX data write verification failed.");
+                NceDarwinSupport.ReleaseMirror(rwMirrorVa, alignedSize);
             }
         }
 
@@ -128,8 +156,8 @@ namespace Ryujinx.Cpu.Nce
 
         /// <summary>
         /// Patches a loaded Switch NSO .text segment in-place, promotes its enclosing 16 KiB host pages
-        /// to iOS Mach JIT ownership, and applies exact per-4 KiB union permissions (RX or RWX).
-        /// Called right after ProcessLoaderHelper writes .text/.rodata/.data and sets section permissions.
+        /// to iOS Mach JIT ownership, attaches strict-W^X <c>rw-</c> mirrors for any mixed .text+.data pages,
+        /// and finalizes every code page strictly <c>r-x</c>.
         /// </summary>
         public bool PatchExecutableSegment(ulong textStart, ulong textSize, ulong dataStart = ulong.MaxValue)
         {
@@ -145,8 +173,6 @@ namespace Ryujinx.Cpu.Nce
                     return true;
                 }
 
-                // Promote all overlapping 16 KiB host pages to executable-capable iOS Mach JIT memory
-                // (preserving adjacent .rodata / .data / .bss bytes) and make temporarily RW for patching.
                 if (!_memory.PrepareExecutableRangeForPatching(textStart, textSize))
                 {
                     Logger.Error?.Print(LogClass.Cpu, $"MeloSX NCE failed to prepare executable pages at 0x{textStart:X16} (size=0x{textSize:X}).");
@@ -183,7 +209,7 @@ namespace Ryujinx.Cpu.Nce
                     return false;
                 }
 
-                if (!_memory.FinalizePatchedCodeRange(textStart, textSize, out int rxPages, out int rwxPages))
+                if (!_memory.FinalizePatchedCodeRange(textStart, textSize, out int rxPages, out int mirroredMixedPages))
                 {
                     Logger.Error?.Print(LogClass.Cpu, $"MeloSX NCE failed to finalize patched .text at 0x{textStart:X16}.");
                     return false;
@@ -195,7 +221,7 @@ namespace Ryujinx.Cpu.Nce
                 Logger.Info?.Print(LogClass.Cpu,
                     $"MeloSX NCE patched .text [0x{textStart:X16}..0x{textStart + textSize:X16}): " +
                     $"SVC={stats.SvcCount}, BRK={stats.BrkCount}, TLS={stats.TlsReadCount + stats.TlsWriteCount}, Timer={stats.TimerCount} " +
-                    $"({stats.TotalStubBytes} B stubs, {rxPages} RX + {rwxPages} RWX host pages).");
+                    $"({stats.TotalStubBytes} B stubs, {rxPages} RX + {mirroredMixedPages} W^X-mirrored host pages).");
 
                 return true;
             }

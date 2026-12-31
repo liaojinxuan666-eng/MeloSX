@@ -550,6 +550,63 @@ namespace Ryujinx.Cpu.Nce
             }
         }
 
+        /// <summary>
+        /// Creates a separate <c>rw-</c> virtual alias pointing to the exact same physical RAM pages
+        /// as <paramref name="srcVa"/> (which can remain strictly <c>r-x</c> under iOS 18.5+ W^X).
+        /// </summary>
+        public static bool TryCreateRwMirror(ulong srcVa, ulong size, out ulong rwMirrorVa)
+        {
+            rwMirrorVa = 0;
+
+            if (!IsPlatformEligible || size == 0)
+            {
+                return false;
+            }
+
+            const int VmInheritNone = 2;
+            uint selfTask = MachTaskSelf();
+            ulong target = 0;
+
+            int kr = MachVmRemap(
+                selfTask,
+                ref target,
+                size,
+                0,
+                VmFlagsAnywhere,
+                selfTask,
+                srcVa,
+                0,
+                out _,
+                out _,
+                VmInheritNone);
+
+            if (kr != KernSuccess || target == 0)
+            {
+                Logger.Warning?.Print(LogClass.Cpu,
+                    $"MeloSX NCE: mach_vm_remap RW mirror failed for 0x{srcVa:X16} (size=0x{size:X}, kr={kr}).");
+                return false;
+            }
+
+            if (!TryProtect(target, size, MemoryPermission.ReadAndWrite))
+            {
+                MachVmDeallocate(selfTask, target, size);
+                Logger.Warning?.Print(LogClass.Cpu,
+                    $"MeloSX NCE: failed to protect RW mirror 0x{target:X16} as RW.");
+                return false;
+            }
+
+            rwMirrorVa = target;
+            return true;
+        }
+
+        public static void ReleaseMirror(ulong mirrorVa, ulong size)
+        {
+            if (IsPlatformEligible && mirrorVa != 0 && size != 0)
+            {
+                MachVmDeallocate(MachTaskSelf(), mirrorVa, size);
+            }
+        }
+
         public static bool TryProtect(ulong va, ulong size, MemoryPermission permission)
         {
             if (!IsPlatformEligible || size == 0)

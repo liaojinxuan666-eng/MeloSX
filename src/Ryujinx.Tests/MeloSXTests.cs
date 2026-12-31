@@ -363,5 +363,139 @@ namespace Ryujinx.Tests
             Assert.That(table.GetEffectiveHostPermission(dataHostPage, out _, out _), Is.EqualTo(MemoryPermission.None));
             Assert.That(table.GetHostTrackingMask(dataHostPage), Is.EqualTo(NcePagePermissionTable.TrackMaskRw));
         }
+
+        [Test]
+        public void NcePagePermissionTable_StrictWx_NeverRequestsRwxAndIdentifiesMixedPages()
+        {
+            const ulong regionStart = 0x0000_0005_0100_0000UL;
+            const ulong hostPage = 16 * 1024;
+            const ulong guestPage = 4 * 1024;
+
+            NcePagePermissionTable table = new(regionStart, 4 * 1024 * 1024, hostPage, strictWx: true);
+            Assert.That(table.StrictWx, Is.True);
+
+            // rtld mixed page: .text (RX) + .rodata (R) + .data (RW).
+            table.SetGuestRangePermission(regionStart, 2 * guestPage, MemoryPermission.ReadAndExecute, markPatchedCode: true);
+            table.SetGuestRangePermission(regionStart + 2 * guestPage, guestPage, MemoryPermission.Read);
+            table.SetGuestRangePermission(regionStart + 3 * guestPage, guestPage, MemoryPermission.ReadAndWrite);
+
+            // Under strict W^X (iOS 18.5+), hardware permission MUST be ReadAndExecute (never ReadWriteExecute!).
+            Assert.That(
+                table.GetEffectiveHostPermission(regionStart, out _, out _),
+                Is.EqualTo(MemoryPermission.ReadAndExecute));
+            Assert.That(table.IsHostPageMixedExecutableAndWritable(regionStart), Is.True);
+            Assert.That(table.IsGuestPageWritable(regionStart), Is.False);
+            Assert.That(table.IsGuestPageWritable(regionStart + 2 * guestPage), Is.False);
+            Assert.That(table.IsGuestPageWritable(regionStart + 3 * guestPage), Is.True);
+        }
+
+        [Test]
+        public unsafe void NceArm64StoreEmulator_EmulatesAllCommonSwitchStoresAndAdvancesPc()
+        {
+            const ulong guestBase = 0x0000_0005_0100_3000UL;
+            byte[] backing = new byte[4096];
+            ulong[] gpr = new ulong[29];
+            byte[] simd = new byte[32 * 16];
+            ulong fp = 0, lr = 0, sp = guestBase + 0x800, pc = 0x0000_0005_0100_0100UL;
+
+            fixed (byte* pBacking = backing)
+            fixed (ulong* pGpr = gpr)
+            fixed (byte* pSimd = simd)
+            {
+                nint backingPtr = (nint)pBacking;
+                NceArm64StoreEmulator.TryResolveWritableDelegate resolver = (ulong va, int count, out nint dst) =>
+                {
+                    if (va >= guestBase && va + (ulong)count <= guestBase + (ulong)backing.Length)
+                    {
+                        dst = backingPtr + (nint)(va - guestBase);
+                        return true;
+                    }
+
+                    dst = 0;
+                    return false;
+                };
+
+                NceArm64StoreEmulator.Arm64SignalState state = new()
+                {
+                    Gpr = pGpr,
+                    Fp = &fp,
+                    Lr = &lr,
+                    Sp = &sp,
+                    Pc = &pc,
+                    Simd = pSimd,
+                };
+
+                // 1. STR X0, [X1, #16]
+                gpr[0] = 0x0123_4567_89AB_CDEFUL;
+                gpr[1] = guestBase;
+                uint strX0 = NceArm64Encoder.EncodeStrImm64(0, 1, 16);
+                Assert.That(NceArm64StoreEmulator.TryEmulateStore(strX0, ref state, resolver), Is.True);
+                Assert.That(*(ulong*)(pBacking + 16), Is.EqualTo(0x0123_4567_89AB_CDEFUL));
+                Assert.That(pc, Is.EqualTo(0x0000_0005_0100_0104UL));
+
+                // 2. STRB W2, [X1, #3] (0x39000C22)
+                gpr[2] = 0xABUL;
+                uint strb = 0x3900_0000u | (3u << 10) | (1u << 5) | 2u;
+                Assert.That(NceArm64StoreEmulator.TryEmulateStore(strb, ref state, resolver), Is.True);
+                Assert.That(backing[3], Is.EqualTo(0xAB));
+
+                // 3. STP X3, X4, [X5], #16 (post-index integer pair: opc=10, mode=001, imm7=2)
+                gpr[3] = 0xAAAA_BBBB_CCCC_DDDDUL;
+                gpr[4] = 0x1111_2222_3333_4444UL;
+                gpr[5] = guestBase + 0x40;
+                uint stpPost = 0xA880_0000u | (2u << 15) | (4u << 10) | (5u << 5) | 3u;
+                Assert.That(NceArm64StoreEmulator.TryEmulateStore(stpPost, ref state, resolver), Is.True);
+                Assert.That(*(ulong*)(pBacking + 0x40), Is.EqualTo(0xAAAA_BBBB_CCCC_DDDDUL));
+                Assert.That(*(ulong*)(pBacking + 0x48), Is.EqualTo(0x1111_2222_3333_4444UL));
+                Assert.That(gpr[5], Is.EqualTo(guestBase + 0x50), "Post-index STP must advance base register");
+
+                // 4. STP Q0, Q1, [X6], #32 (SIMD memset/.bss clearing: opc=10, V=1, mode=001, imm7=2)
+                *(ulong*)(pSimd + 0) = 0xDEAD_BEEF_1234_5678UL;
+                *(ulong*)(pSimd + 8) = 0xCAFE_BABE_8765_4321UL;
+                *(ulong*)(pSimd + 16) = 0x5555_6666_7777_8888UL;
+                *(ulong*)(pSimd + 24) = 0x9999_AAAA_BBBB_CCCCUL;
+                gpr[6] = guestBase + 0x80;
+                uint stpQPost = 0xAC80_0000u | (2u << 15) | (1u << 10) | (6u << 5) | 0u;
+                Assert.That(NceArm64StoreEmulator.TryEmulateStore(stpQPost, ref state, resolver), Is.True);
+                Assert.That(*(ulong*)(pBacking + 0x80), Is.EqualTo(0xDEAD_BEEF_1234_5678UL));
+                Assert.That(*(ulong*)(pBacking + 0x88), Is.EqualTo(0xCAFE_BABE_8765_4321UL));
+                Assert.That(*(ulong*)(pBacking + 0x90), Is.EqualTo(0x5555_6666_7777_8888UL));
+                Assert.That(*(ulong*)(pBacking + 0x98), Is.EqualTo(0x9999_AAAA_BBBB_CCCCUL));
+                Assert.That(gpr[6], Is.EqualTo(guestBase + 0xA0));
+
+                // 5. DC ZVA, X7 (zeroes 64-byte aligned cache line)
+                Array.Fill(backing, (byte)0xFF, 0x100, 64);
+                gpr[7] = guestBase + 0x120; // inside [0x100..0x140)
+                uint dcZva = 0xD50B_7420u | 7u;
+                Assert.That(NceArm64StoreEmulator.TryEmulateStore(dcZva, ref state, resolver), Is.True);
+                for (int i = 0; i < 64; i++)
+                {
+                    Assert.That(backing[0x100 + i], Is.EqualTo(0));
+                }
+
+                // 6. STLR X8, [X9] (64-bit store-release: size=11 -> 0xC89F_FC00)
+                gpr[8] = 0xFEED_FACE_1234_9999UL;
+                gpr[9] = guestBase + 0x180;
+                uint stlr = 0xC89F_FC00u | (9u << 5) | 8u;
+                Assert.That(NceArm64StoreEmulator.TryEmulateStore(stlr, ref state, resolver), Is.True);
+                Assert.That(*(ulong*)(pBacking + 0x180), Is.EqualTo(0xFEED_FACE_1234_9999UL));
+
+                // 7. LDADDAL X10, X11, [X12] (64-bit LSE atomic fetch-add: size=11, A=1, R=1, opc=000 -> 0xF8E0_0000)
+                *(ulong*)(pBacking + 0x1C0) = 100UL;
+                gpr[10] = 25UL;
+                gpr[11] = 0UL;
+                gpr[12] = guestBase + 0x1C0;
+                uint ldaddal = 0xF8E0_0000u | (10u << 16) | (12u << 5) | 11u;
+                Assert.That(NceArm64StoreEmulator.TryEmulateStore(ldaddal, ref state, resolver), Is.True);
+                Assert.That(gpr[11], Is.EqualTo(100UL));
+                Assert.That(*(ulong*)(pBacking + 0x1C0), Is.EqualTo(125UL));
+
+                // 8. Non-writable target rejected cleanly without advancing PC.
+                ulong pcBefore = pc;
+                gpr[1] = 0x0000_0005_0100_0000UL; // outside backing
+                Assert.That(NceArm64StoreEmulator.TryEmulateStore(strX0, ref state, resolver), Is.False);
+                Assert.That(pc, Is.EqualTo(pcBefore));
+            }
+        }
     }
 }

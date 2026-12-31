@@ -2,16 +2,16 @@ using ARMeilleure.Memory;
 using Ryujinx.Common;
 using Ryujinx.Common.Logging;
 using Ryujinx.Common.Memory;
-using Ryujinx.Cpu.Signal;
 using Ryujinx.Memory;
 using Ryujinx.Memory.Range;
 using Ryujinx.Memory.Tracking;
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Ryujinx.Cpu.Nce
 {
@@ -20,9 +20,14 @@ namespace Ryujinx.Cpu.Nce
     /// Reserves a contiguous 2 MiB-aligned host VA window inside Switch's 39-bit ceiling (&lt; 512 GiB):
     ///   [WindowBase, GuestRegionStart)   = 16 MiB NCE Trampoline &amp; Patch Arena (guaranteed within +-128 MiB of .text)
     ///   [GuestRegionStart, WindowEnd)    = 1:1 Guest Virtual Address Space (guest_va == host_va)
-    /// Supports zero-copy 16 KiB-aligned mach_vm_remap, coherent sub-16 KiB shared-memory mappings,
-    /// per-4 KiB guest permission unions across 16 KiB Apple Silicon host pages, iOS Mach JIT
-    /// ownership promotion for executable pages, and loop-safe GPU write-tracking via <see cref="NativeSignalHandler"/>.
+    ///
+    /// Designed for strict W^X on Apple Silicon iOS 18.5+ (where XNU silently downgrades RWX to RW):
+    /// - Pure code pages stay strictly <c>r-x</c> with Mach JIT ownership (<c>VM_LEDGER_FLAG_NO_FOOTPRINT</c>).
+    /// - Pure data pages stay strictly <c>rw-</c> / <c>r--</c> / <c>---</c>.
+    /// - Rare mixed 16 KiB host pages sharing Switch .text and .data (such as <c>nnrtld</c>) stay strictly
+    ///   <c>r-x</c> at the guest VA while a dual-mapped <c>rw-</c> Mach mirror backs the same physical RAM;
+    ///   writes to writable 4 KiB sub-pages are transparently serviced via <see cref="NceDarwinSignalHandler"/>
+    ///   and <see cref="NceArm64StoreEmulator"/> without ever requesting RWX.
     /// </summary>
     public sealed unsafe class NceMemoryManager : VirtualMemoryManagerRefCountedBase, IMemoryManager, IVirtualMemoryManagerTracked
     {
@@ -36,11 +41,13 @@ namespace Ryujinx.Cpu.Nce
         private readonly ManagedPageFlags _pages;
         private readonly NcePagePermissionTable _permTable;
         private readonly long[] _hostPageSharedPa; // per 16 KiB host page: backing PA base if shared-remapped, else -1
-        private readonly MemoryEhMeilleure.TrackingEventDelegate _trackingDelegate;
+        private readonly ConcurrentDictionary<ulong, ulong> _mixedPageRwMirrors = new(); // hostPageVa -> rwMirrorVa
         private readonly ulong _hostPageSize;
         private readonly object _patchArenaLock = new();
         private readonly object _mapLock = new();
         private ulong _patchArenaCursor;
+        private ulong _selfTestProbePageVa;
+        private long _emulatedMixedWriteCount;
         private bool _signalRegistered;
         private bool _disposed;
 
@@ -49,6 +56,8 @@ namespace Ryujinx.Cpu.Nce
         public ulong WindowEnd => WindowBase + WindowSize;
         public ulong GuestRegionStart => WindowBase + PatchArenaSize;
         public ulong GuestRegionEnd => WindowEnd;
+        public bool StrictWx => _permTable.StrictWx;
+        public long EmulatedMixedWriteCount => Interlocked.Read(ref _emulatedMixedWriteCount);
 
         public bool UsesPrivateAllocations => false;
         public int AddressSpaceBits { get; }
@@ -87,25 +96,21 @@ namespace Ryujinx.Cpu.Nce
             AddressSpaceSize = asSize;
             AddressSpaceBits = asBits;
 
+            // On Apple Silicon iOS (e.g. iOS 18.5), XNU silently downgrades RWX -> RW.
+            // Strict W^X mode keeps executable host pages strictly r-x and handles mixed .text+.data
+            // pages via dual-mapped rw- mirrors + single-instruction store emulation.
+            bool strictWx = OperatingSystem.IsIOS() || OperatingSystem.IsMacOS();
+
             _pageTable = new PageTable<ulong>();
             _pages = new ManagedPageFlags(asBits);
-            _permTable = new NcePagePermissionTable(GuestRegionStart, GuestRegionEnd - GuestRegionStart, _hostPageSize);
+            _permTable = new NcePagePermissionTable(GuestRegionStart, GuestRegionEnd - GuestRegionStart, _hostPageSize, strictWx);
             _hostPageSharedPa = new long[_permTable.HostPageCount];
             Array.Fill(_hostPageSharedPa, -1L);
 
             Tracking = new MemoryTracking(this, (int)_hostPageSize, invalidAccessHandler);
-            _trackingDelegate = HandleSignalTrackingEvent;
 
-            NativeSignalHandler.InitializeSignalHandler();
-            _signalRegistered = NativeSignalHandler.AddTrackedRegion(
-                (nuint)GuestRegionStart,
-                (nuint)GuestRegionEnd,
-                Marshal.GetFunctionPointerForDelegate(_trackingDelegate));
-
-            if (!_signalRegistered)
-            {
-                throw new InvalidOperationException("Failed to register NCE memory tracking signal region.");
-            }
+            NceDarwinSignalHandler.RegisterManager(this);
+            _signalRegistered = true;
         }
 
         public static bool TryCreate(
@@ -143,7 +148,7 @@ namespace Ryujinx.Cpu.Nce
 
         /// <summary>
         /// Reserves a host-page-aligned executable-capable slice inside the 16 MiB NCE Patch Arena
-        /// (allocated via iOS Mach JIT ownership workaround so RX and RWX both work cleanly).
+        /// (allocated via iOS Mach JIT ownership workaround so <c>r-x</c> execution and <c>rw-</c> mirrors work cleanly).
         /// </summary>
         public bool TryAllocatePatchArena(ulong byteSize, out ulong va, out ulong alignedSize)
         {
@@ -170,7 +175,7 @@ namespace Ryujinx.Cpu.Nce
         }
 
         /// <summary>
-        /// Finalizes a Patch Arena range (trampolines or stub sections) as executable (RX).
+        /// Finalizes a Patch Arena range (trampolines or stub sections) as strictly <c>r-x</c>.
         /// </summary>
         public bool FinalizePatchArenaRange(ulong va, ulong size, MemoryPermission permission = MemoryPermission.ReadAndExecute)
         {
@@ -180,6 +185,22 @@ namespace Ryujinx.Cpu.Nce
 
             NceDarwinSupport.SysIcacheInvalidate((nint)start, (nuint)alignedSize);
             return NceDarwinSupport.TryProtect(start, alignedSize, permission);
+        }
+
+        /// <summary>
+        /// Registers a temporary Patch Arena probe page and its <c>rw-</c> mirror so <see cref="NceCpuContext"/>
+        /// can verify live hardware SIGBUS -> store-emulator -> <c>rw-</c> mirror round-trip before running guest code.
+        /// </summary>
+        internal void RegisterSelfTestMirror(ulong probePageVa, ulong rwMirrorVa)
+        {
+            _mixedPageRwMirrors[probePageVa] = rwMirrorVa;
+            Volatile.Write(ref _selfTestProbePageVa, probePageVa);
+        }
+
+        internal void UnregisterSelfTestMirror(ulong probePageVa)
+        {
+            Volatile.Write(ref _selfTestProbePageVa, 0UL);
+            _mixedPageRwMirrors.TryRemove(probePageVa, out _);
         }
 
         /// <summary>
@@ -226,13 +247,13 @@ namespace Ryujinx.Cpu.Nce
 
         /// <summary>
         /// Marks the 4 KiB guest pages inside <c>[va, va + size)</c> as patched NCE executable code,
-        /// flushes the ARM64 instruction cache, and applies each enclosing 16 KiB host page's exact
-        /// union permission (RX for pure code pages, RWX for mixed .text+.data boundary pages).
+        /// creates dual-mapped <c>rw-</c> mirrors for any mixed .text+.data 16 KiB boundary pages under strict W^X,
+        /// flushes the ARM64 instruction cache, and sets every executable host page strictly <c>r-x</c>.
         /// </summary>
-        public bool FinalizePatchedCodeRange(ulong va, ulong size, out int rxPages, out int rwxPages)
+        public bool FinalizePatchedCodeRange(ulong va, ulong size, out int rxPages, out int mirroredMixedPages)
         {
             rxPages = 0;
-            rwxPages = 0;
+            mirroredMixedPages = 0;
 
             if (size == 0)
             {
@@ -259,9 +280,9 @@ namespace Ryujinx.Cpu.Nce
                         return false;
                     }
 
-                    if (effective == MemoryPermission.ReadWriteExecute)
+                    if (_mixedPageRwMirrors.ContainsKey(pageVa))
                     {
-                        rwxPages++;
+                        mirroredMixedPages++;
                     }
                     else
                     {
@@ -280,6 +301,8 @@ namespace Ryujinx.Cpu.Nce
                 return true;
             }
 
+            ReleaseMixedPageMirrorLocked(hostPageVa);
+
             if (!NceDarwinSupport.TryReallocateExecutablePreservingContents(hostPageVa, _hostPageSize))
             {
                 return false;
@@ -291,6 +314,34 @@ namespace Ryujinx.Cpu.Nce
             return true;
         }
 
+        private bool EnsureMixedPageRwMirrorLocked(ulong hostPageVa)
+        {
+            if (_mixedPageRwMirrors.ContainsKey(hostPageVa))
+            {
+                return true;
+            }
+
+            if (!NceDarwinSupport.TryCreateRwMirror(hostPageVa, _hostPageSize, out ulong mirrorVa))
+            {
+                Logger.Error?.Print(LogClass.Cpu,
+                    $"MeloSX NCE failed to create dual-mapped rw- mirror for mixed host page 0x{hostPageVa:X16}.");
+                return false;
+            }
+
+            _mixedPageRwMirrors[hostPageVa] = mirrorVa;
+            Logger.Info?.Print(LogClass.Cpu,
+                $"MeloSX NCE attached strict-W^X rw- mirror 0x{mirrorVa:X16} for mixed .text+.data page 0x{hostPageVa:X16}.");
+            return true;
+        }
+
+        private void ReleaseMixedPageMirrorLocked(ulong hostPageVa)
+        {
+            if (_mixedPageRwMirrors.TryRemove(hostPageVa, out ulong mirrorVa))
+            {
+                NceDarwinSupport.ReleaseMirror(mirrorVa, _hostPageSize);
+            }
+        }
+
         private bool ApplyHostPageProtectionLocked(ulong hostPageVa, MemoryPermission effective, bool forceApply = false)
         {
             if (!_permTable.ContainsHostPage(hostPageVa))
@@ -299,13 +350,11 @@ namespace Ryujinx.Cpu.Nce
             }
 
             byte targetRwx = NcePagePermissionTable.ToRwxBits(effective);
-            if (!forceApply && _permTable.GetAppliedHardwareRwx(hostPageVa) == targetRwx)
-            {
-                return true;
-            }
+            bool isExecTarget = (targetRwx & NcePagePermissionTable.PermExecute) != 0;
+            bool isMixed = _permTable.IsHostPageMixedExecutableAndWritable(hostPageVa);
 
             // On iOS, any guest host page acquiring Execute permission must be backed by Mach JIT ownership.
-            if ((targetRwx & NcePagePermissionTable.PermExecute) != 0 && !_permTable.IsMachJitOwned(hostPageVa))
+            if (isExecTarget && !_permTable.IsMachJitOwned(hostPageVa))
             {
                 if (!PromoteHostPageToMachJitLocked(hostPageVa))
                 {
@@ -314,7 +363,22 @@ namespace Ryujinx.Cpu.Nce
                 }
             }
 
-            if ((targetRwx & NcePagePermissionTable.PermExecute) != 0)
+            // Under strict W^X, any mixed .text + .data host page MUST have a dual-mapped rw- mirror
+            // BEFORE switching the guest VA to strictly r-x.
+            if (StrictWx && isMixed)
+            {
+                if (!EnsureMixedPageRwMirrorLocked(hostPageVa))
+                {
+                    return false;
+                }
+            }
+
+            if (!forceApply && _permTable.GetAppliedHardwareRwx(hostPageVa) == targetRwx)
+            {
+                return true;
+            }
+
+            if (isExecTarget)
             {
                 NceDarwinSupport.SysIcacheInvalidate((nint)hostPageVa, (nuint)_hostPageSize);
             }
@@ -328,35 +392,111 @@ namespace Ryujinx.Cpu.Nce
             return true;
         }
 
-        private ulong HandleSignalTrackingEvent(ulong offsetFromGuestStart, ulong size, bool write)
+        private bool TryResolveWritableForEmulation(ulong guestVa, int byteCount, out nint writableHostPtr)
         {
-            ulong guestVa = GuestRegionStart + offsetFromGuestStart;
-            ulong hostPageVa = BitUtils.AlignDown(guestVa, _hostPageSize);
+            writableHostPtr = 0;
 
+            if (byteCount <= 0)
+            {
+                return false;
+            }
+
+            ulong hostPageVa = BitUtils.AlignDown(guestVa, _hostPageSize);
+            ulong endHostPageVa = BitUtils.AlignDown(guestVa + (ulong)byteCount - 1UL, _hostPageSize);
+            if (hostPageVa != endHostPageVa)
+            {
+                return false;
+            }
+
+            if (_mixedPageRwMirrors.TryGetValue(hostPageVa, out ulong mirrorVa))
+            {
+                bool isSelfTest = hostPageVa == Volatile.Read(ref _selfTestProbePageVa);
+                if (isSelfTest || _permTable.IsGuestPageWritable(guestVa))
+                {
+                    writableHostPtr = (nint)(mirrorVa + (guestVa - hostPageVa));
+                    return true;
+                }
+
+                return false;
+            }
+
+            // Allow secondary stores of a pair instruction (e.g. STP) landing on an adjacent pure rw- guest page.
+            if (guestVa >= GuestRegionStart &&
+                guestVa < GuestRegionEnd &&
+                _permTable.IsGuestPageWritable(guestVa) &&
+                (_permTable.GetAppliedHardwareRwx(hostPageVa) & NcePagePermissionTable.PermWrite) != 0)
+            {
+                writableHostPtr = (nint)guestVa;
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Native Darwin SIGBUS / SIGSEGV fault handler entry point invoked from <see cref="NceDarwinSignalHandler"/>.
+        /// Handles:
+        /// 1. Strict-W^X writes to writable 4 KiB sub-pages inside mixed <c>r-x</c> host pages (emulated via <c>rw-</c> mirror).
+        /// 2. GPU MemoryTracking faults inside <c>[GuestRegionStart, GuestRegionEnd)</c>.
+        /// 3. One-shot transient protection-race recovery (never infinite-loops).
+        /// </summary>
+        internal bool TryHandleDarwinFault(
+            int sig,
+            ulong faultAddr,
+            bool isWrite,
+            uint esr,
+            ref NceArm64StoreEmulator.Arm64SignalState state)
+        {
+            ulong hostPageVa = BitUtils.AlignDown(faultAddr, _hostPageSize);
+
+            // Path 1: Strict-W^X mixed-page write trap (also exercised by startup self-test).
+            if (isWrite && _mixedPageRwMirrors.ContainsKey(hostPageVa))
+            {
+                bool isSelfTest = hostPageVa == Volatile.Read(ref _selfTestProbePageVa);
+                if (isSelfTest || _permTable.IsGuestPageWritable(faultAddr))
+                {
+                    ulong pc = *state.Pc;
+                    uint inst = *(uint*)pc;
+
+                    if (NceArm64StoreEmulator.TryEmulateStore(inst, ref state, TryResolveWritableForEmulation))
+                    {
+                        Interlocked.Increment(ref _emulatedMixedWriteCount);
+
+                        if (!isSelfTest &&
+                            _permTable.ContainsHostPage(hostPageVa) &&
+                            _permTable.GetHostTrackingMask(hostPageVa) != NcePagePermissionTable.TrackMaskRw)
+                        {
+                            Tracking.VirtualMemoryEvent(hostPageVa, _hostPageSize, write: true);
+                        }
+
+                        return true;
+                    }
+
+                    Logger.Error?.Print(LogClass.Cpu,
+                        $"MeloSX NCE unsupported ARM64 store on strict-W^X mixed page: " +
+                        $"inst=0x{inst:X8}, pc=0x{pc:X16}, faultAddr=0x{faultAddr:X16}, esr=0x{esr:X8}.");
+                    return false;
+                }
+            }
+
+            // Path 2: Guest region GPU tracking or transient race.
             if (!_permTable.ContainsHostPage(hostPageVa))
             {
-                return 0;
+                return false;
             }
 
             byte trackingMask = _permTable.GetHostTrackingMask(hostPageVa);
-
-            // Case 1: Genuine GPU tracking restriction is active on this host page.
             if (trackingMask != NcePagePermissionTable.TrackMaskRw)
             {
-                ulong alignedEnd = BitUtils.AlignUp(guestVa + size, _hostPageSize);
-                if (Tracking.VirtualMemoryEvent(hostPageVa, alignedEnd - hostPageVa, write))
-                {
-                    return guestVa;
-                }
-
-                return 0;
+                return Tracking.VirtualMemoryEvent(hostPageVa, _hostPageSize, isWrite);
             }
 
-            // Case 2: No GPU tracking restriction on this page!
-            // Allow at most ONE transient-race repair if the page is mapped and has non-None effective permissions,
-            // preventing any possibility of an infinite SIGBUS loop.
             MemoryPermission effective = _permTable.GetEffectiveHostPermission(hostPageVa, out byte unionRwx, out bool hasPatched);
-            if (effective != MemoryPermission.None && _permTable.TryConsumeOneShotRepair(hostPageVa))
+            bool effectiveAllowsAccess = isWrite
+                ? (NcePagePermissionTable.ToRwxBits(effective) & NcePagePermissionTable.PermWrite) != 0
+                : effective != MemoryPermission.None;
+
+            if (effectiveAllowsAccess && _permTable.TryConsumeOneShotRepair(hostPageVa))
             {
                 if ((NcePagePermissionTable.ToRwxBits(effective) & NcePagePermissionTable.PermExecute) != 0)
                 {
@@ -366,16 +506,15 @@ namespace Ryujinx.Cpu.Nce
                 if (NceDarwinSupport.TryProtect(hostPageVa, _hostPageSize, effective))
                 {
                     _permTable.SetAppliedHardwarePermission(hostPageVa, effective);
-                    return guestVa;
+                    return true;
                 }
             }
 
-            // Unhandled guest memory/execution fault — log once and return 0 so NativeSignalHandler
-            // chains cleanly to the crash handler instead of spinning forever.
             Logger.Error?.Print(LogClass.Cpu,
-                $"MeloSX NCE unhandled guest fault: va=0x{guestVa:X16}, write={write}, mapped={IsMapped(guestVa)}, " +
-                $"unionRwx=0x{unionRwx:X}, patched={hasPatched}, applied=0x{_permTable.GetAppliedHardwareRwx(hostPageVa):X}, effective={effective}.");
-            return 0;
+                $"MeloSX NCE unhandled guest fault: sig={sig}, va=0x{faultAddr:X16}, pc=0x{*state.Pc:X16}, esr=0x{esr:X8}, " +
+                $"write={isWrite}, mapped={IsMapped(faultAddr)}, unionRwx=0x{unionRwx:X}, patched={hasPatched}, " +
+                $"hasMirror={_mixedPageRwMirrors.ContainsKey(hostPageVa)}, effective={effective}.");
+            return false;
         }
 
         private void AssertMapped(ulong va, ulong size)
@@ -445,6 +584,7 @@ namespace Ryujinx.Cpu.Nce
                             ulong pPa = curPa;
                             for (ulong off = 0; off < alignedMidSize; off += _hostPageSize, p += _hostPageSize, pPa += _hostPageSize)
                             {
+                                ReleaseMixedPageMirrorLocked(p);
                                 int hIdx = _permTable.GetHostPageIndex(p);
                                 _hostPageSharedPa[hIdx] = (long)pPa;
                                 _permTable.SetMachJitOwned(p, false);
@@ -478,7 +618,7 @@ namespace Ryujinx.Cpu.Nce
                 // Horizon maps guest pages readable/writable until SetProcessMemoryPermission/Reprotect narrows them.
                 _permTable.SetGuestRangePermission(va, size, MemoryPermission.ReadAndWrite);
 
-                // Re-apply effective protection on enclosing host pages (preserving Execute if a neighbor sub-page is code!).
+                // Re-apply effective protection on enclosing host pages (preserving Execute + mirror if neighbor is code!).
                 ulong alignedStart = BitUtils.AlignDown(va, _hostPageSize);
                 ulong alignedEnd = BitUtils.AlignUp(va + size, _hostPageSize);
                 for (ulong pageVa = alignedStart; pageVa < alignedEnd; pageVa += _hostPageSize)
@@ -493,6 +633,11 @@ namespace Ryujinx.Cpu.Nce
 
         private void MapPrivateRangeCopyLocked(ulong va, ulong pa, ulong alignedSize)
         {
+            for (ulong p = va; p < va + alignedSize; p += _hostPageSize)
+            {
+                ReleaseMixedPageMirrorLocked(p);
+            }
+
             if (!NceDarwinSupport.TryAllocateOverwriteRw(va, alignedSize))
             {
                 throw new InvalidOperationException($"NCE failed to map region va=0x{va:X16}, size=0x{alignedSize:X16}.");
@@ -522,6 +667,7 @@ namespace Ryujinx.Cpu.Nce
             // and sub-page offset matches (e.g. 4 KiB Time shared memory!), remap directly to _backingMemory.
             if (!anyMapped && offsetsMatch)
             {
+                ReleaseMixedPageMirrorLocked(pageVa);
                 ulong srcAddr = (ulong)_backingMemory.Pointer + alignedPaBase;
                 if (NceDarwinSupport.TryRemapShared(pageVa, srcAddr, _hostPageSize))
                 {
@@ -541,6 +687,7 @@ namespace Ryujinx.Cpu.Nce
             // Otherwise, materialize a private RW host page (preserving any existing mapped sub-pages) and copy the slice.
             if (!anyMapped)
             {
+                ReleaseMixedPageMirrorLocked(pageVa);
                 if (!NceDarwinSupport.TryAllocateOverwriteRw(pageVa, _hostPageSize))
                 {
                     throw new InvalidOperationException($"NCE failed to commit sub-page host frame at 0x{pageVa:X16}.");
@@ -552,7 +699,6 @@ namespace Ryujinx.Cpu.Nce
             }
             else if (_hostPageSharedPa[hostIdx] >= 0)
             {
-                // Detach from shared backing into a private copy so we never overwrite unrelated _backingMemory bytes.
                 int frameLen = (int)_hostPageSize;
                 byte[] saved = ArrayPool<byte>.Shared.Rent(frameLen);
                 try
@@ -560,6 +706,7 @@ namespace Ryujinx.Cpu.Nce
                     NceDarwinSupport.TryProtect(pageVa, _hostPageSize, MemoryPermission.ReadAndWrite);
                     new ReadOnlySpan<byte>((void*)pageVa, frameLen).CopyTo(saved.AsSpan(0, frameLen));
 
+                    ReleaseMixedPageMirrorLocked(pageVa);
                     if (!NceDarwinSupport.TryAllocateOverwriteRw(pageVa, _hostPageSize))
                     {
                         throw new InvalidOperationException($"NCE failed to split shared sub-page host frame at 0x{pageVa:X16}.");
@@ -575,26 +722,32 @@ namespace Ryujinx.Cpu.Nce
                     ArrayPool<byte>.Shared.Return(saved);
                 }
             }
-            else
+            else if (!_mixedPageRwMirrors.ContainsKey(pageVa))
             {
-                // Ensure temporarily writable for copy (caller restores union permission right after).
                 NceDarwinSupport.TryProtect(pageVa, _hostPageSize, MemoryPermission.ReadAndWrite);
                 _permTable.SetAppliedHardwarePermission(pageVa, MemoryPermission.ReadAndWrite);
             }
 
-            CopyFromBacking(va, pa, len);
+            if (_mixedPageRwMirrors.TryGetValue(pageVa, out ulong mirrorVa))
+            {
+                CopyFromBacking(mirrorVa + (va - pageVa), pa, len);
+            }
+            else
+            {
+                CopyFromBacking(va, pa, len);
+            }
         }
 
-        private void CopyFromBacking(ulong dstVa, ulong srcPa, ulong length)
+        private void CopyFromBacking(ulong dstHostAddr, ulong srcPa, ulong length)
         {
             ulong remaining = length;
-            ulong curVa = dstVa;
+            ulong curDst = dstHostAddr;
             ulong curPa = srcPa;
             while (remaining > 0)
             {
                 int chunk = (int)Math.Min(remaining, int.MaxValue);
-                _backingMemory.GetSpan(curPa, chunk).CopyTo(new Span<byte>((void*)curVa, chunk));
-                curVa += (ulong)chunk;
+                _backingMemory.GetSpan(curPa, chunk).CopyTo(new Span<byte>((void*)curDst, chunk));
+                curDst += (ulong)chunk;
                 curPa += (ulong)chunk;
                 remaining -= (ulong)chunk;
             }
@@ -625,6 +778,7 @@ namespace Ryujinx.Cpu.Nce
                 {
                     for (ulong pageVa = alignedStart; pageVa < alignedEnd; pageVa += _hostPageSize)
                     {
+                        ReleaseMixedPageMirrorLocked(pageVa);
                         _hostPageSharedPa[_permTable.GetHostPageIndex(pageVa)] = -1L;
                         _permTable.SetMachJitOwned(pageVa, false);
                         _permTable.SetAppliedHardwarePermission(pageVa, MemoryPermission.ReadAndWrite);
@@ -636,6 +790,7 @@ namespace Ryujinx.Cpu.Nce
                     {
                         if (!IsAnyPageMapped(pageVa, _hostPageSize))
                         {
+                            ReleaseMixedPageMirrorLocked(pageVa);
                             if (!NceDarwinSupport.TryAllocateOverwriteRw(pageVa, _hostPageSize))
                             {
                                 throw new InvalidOperationException($"NCE MapForeign failed to allocate frame at 0x{pageVa:X16}.");
@@ -643,26 +798,16 @@ namespace Ryujinx.Cpu.Nce
 
                             _hostPageSharedPa[_permTable.GetHostPageIndex(pageVa)] = -1L;
                             _permTable.SetMachJitOwned(pageVa, false);
+                            _permTable.SetAppliedHardwarePermission(pageVa, MemoryPermission.ReadAndWrite);
                         }
-                        else
+                        else if (!_mixedPageRwMirrors.ContainsKey(pageVa))
                         {
                             NceDarwinSupport.TryProtect(pageVa, _hostPageSize, MemoryPermission.ReadAndWrite);
+                            _permTable.SetAppliedHardwarePermission(pageVa, MemoryPermission.ReadAndWrite);
                         }
-
-                        _permTable.SetAppliedHardwarePermission(pageVa, MemoryPermission.ReadAndWrite);
                     }
 
-                    ulong remaining = size;
-                    ulong curVa = va;
-                    ulong curSrc = (ulong)hostPointer;
-                    while (remaining > 0)
-                    {
-                        int chunk = (int)Math.Min(remaining, int.MaxValue);
-                        new ReadOnlySpan<byte>((void*)curSrc, chunk).CopyTo(new Span<byte>((void*)curVa, chunk));
-                        curVa += (ulong)chunk;
-                        curSrc += (ulong)chunk;
-                        remaining -= (ulong)chunk;
-                    }
+                    WriteBytesMirrorAware(va, new ReadOnlySpan<byte>((void*)hostPointer, checked((int)size)));
                 }
 
                 _pages.AddMapping(va, size);
@@ -698,6 +843,7 @@ namespace Ryujinx.Cpu.Nce
                 {
                     if (!IsAnyPageMapped(pageVa, _hostPageSize))
                     {
+                        ReleaseMixedPageMirrorLocked(pageVa);
                         _hostPageSharedPa[_permTable.GetHostPageIndex(pageVa)] = -1L;
                         ApplyHostPageProtectionLocked(pageVa, MemoryPermission.None);
                     }
@@ -728,6 +874,54 @@ namespace Ryujinx.Cpu.Nce
                 _pageTable.Unmap(va);
                 va += PageSize;
                 size -= PageSize;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void* ResolveWritePointerFast(ulong va, int length)
+        {
+            if (_mixedPageRwMirrors.IsEmpty)
+            {
+                return (void*)va;
+            }
+
+            ulong hostPage = BitUtils.AlignDown(va, _hostPageSize);
+            if (_mixedPageRwMirrors.TryGetValue(hostPage, out ulong mirrorVa) &&
+                BitUtils.AlignDown(va + (ulong)Math.Max(length - 1, 0), _hostPageSize) == hostPage)
+            {
+                return (void*)(mirrorVa + (va - hostPage));
+            }
+
+            return (void*)va;
+        }
+
+        private void WriteBytesMirrorAware(ulong va, ReadOnlySpan<byte> data)
+        {
+            if (data.Length == 0)
+            {
+                return;
+            }
+
+            if (_mixedPageRwMirrors.IsEmpty)
+            {
+                data.CopyTo(new Span<byte>((void*)va, data.Length));
+                return;
+            }
+
+            int offset = 0;
+            while (offset < data.Length)
+            {
+                ulong curVa = va + (ulong)offset;
+                ulong hostPage = BitUtils.AlignDown(curVa, _hostPageSize);
+                int toPageEnd = (int)(hostPage + _hostPageSize - curVa);
+                int chunk = Math.Min(data.Length - offset, toPageEnd);
+
+                ulong dstAddr = _mixedPageRwMirrors.TryGetValue(hostPage, out ulong mirrorVa)
+                    ? mirrorVa + (curVa - hostPage)
+                    : curVa;
+
+                data.Slice(offset, chunk).CopyTo(new Span<byte>((void*)dstAddr, chunk));
+                offset += chunk;
             }
         }
 
@@ -798,8 +992,9 @@ namespace Ryujinx.Cpu.Nce
         {
             try
             {
-                SignalMemoryTracking(va, (ulong)Unsafe.SizeOf<T>(), write: true);
-                Unsafe.WriteUnaligned((void*)va, value);
+                int size = Unsafe.SizeOf<T>();
+                SignalMemoryTracking(va, (ulong)size, write: true);
+                Unsafe.WriteUnaligned(ResolveWritePointerFast(va, size), value);
             }
             catch (InvalidMemoryRegionException)
             {
@@ -815,7 +1010,7 @@ namespace Ryujinx.Cpu.Nce
             try
             {
                 SignalMemoryTracking(va, (ulong)data.Length, write: true);
-                data.CopyTo(new Span<byte>((void*)va, data.Length));
+                WriteBytesMirrorAware(va, data);
             }
             catch (InvalidMemoryRegionException)
             {
@@ -831,7 +1026,7 @@ namespace Ryujinx.Cpu.Nce
             try
             {
                 AssertMapped(va, (ulong)data.Length);
-                data.CopyTo(new Span<byte>((void*)va, data.Length));
+                WriteBytesMirrorAware(va, data);
             }
             catch (InvalidMemoryRegionException)
             {
@@ -847,11 +1042,11 @@ namespace Ryujinx.Cpu.Nce
             try
             {
                 SignalMemoryTracking(va, (ulong)data.Length, write: false);
-                Span<byte> target = new((void*)va, data.Length);
-                bool changed = !data.SequenceEqual(target);
+                ReadOnlySpan<byte> existing = new((void*)va, data.Length);
+                bool changed = !data.SequenceEqual(existing);
                 if (changed)
                 {
-                    data.CopyTo(target);
+                    WriteBytesMirrorAware(va, data);
                 }
 
                 return changed;
@@ -906,13 +1101,15 @@ namespace Ryujinx.Cpu.Nce
                 AssertMapped(va, (ulong)size);
             }
 
-            return new WritableRegion(null, va, new NativeMemoryManager<byte>((nuint)va, size).Memory);
+            nuint ptr = (nuint)ResolveWritePointerFast(va, size);
+            return new WritableRegion(null, va, new NativeMemoryManager<byte>(ptr, size).Memory);
         }
 
         public ref T GetRef<T>(ulong va) where T : unmanaged
         {
-            SignalMemoryTracking(va, (ulong)Unsafe.SizeOf<T>(), write: true);
-            return ref Unsafe.AsRef<T>((void*)va);
+            int size = Unsafe.SizeOf<T>();
+            SignalMemoryTracking(va, (ulong)size, write: true);
+            return ref Unsafe.AsRef<T>(ResolveWritePointerFast(va, size));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1020,9 +1217,9 @@ namespace Ryujinx.Cpu.Nce
                     return;
                 }
 
-                // NOTE: TrackingReprotect can be invoked from inside the POSIX signal handler
-                // (via Tracking.VirtualMemoryEvent), so do NOT acquire _mapLock here — _permTable
-                // updates are single-byte atomic operations and executable protection is preserved.
+                // Invoked from inside the POSIX signal handler via Tracking.VirtualMemoryEvent:
+                // do NOT acquire _mapLock here — _permTable updates are single-byte atomic operations
+                // and executable protection is always preserved under strict W^X.
                 ulong start = BitUtils.AlignDown(va, _hostPageSize);
                 ulong end = BitUtils.AlignUp(va + size, _hostPageSize);
 
@@ -1068,10 +1265,16 @@ namespace Ryujinx.Cpu.Nce
 
             if (_signalRegistered)
             {
-                NativeSignalHandler.RemoveTrackedRegion((nuint)GuestRegionStart);
+                NceDarwinSignalHandler.UnregisterManager(this);
                 _signalRegistered = false;
             }
 
+            foreach (KeyValuePair<ulong, ulong> pair in _mixedPageRwMirrors)
+            {
+                NceDarwinSupport.ReleaseMirror(pair.Value, _hostPageSize);
+            }
+
+            _mixedPageRwMirrors.Clear();
             NceDarwinSupport.ReleaseDirectVaWindow(WindowBase, WindowSize);
         }
 

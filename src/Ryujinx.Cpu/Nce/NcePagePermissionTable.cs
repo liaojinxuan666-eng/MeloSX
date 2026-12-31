@@ -55,8 +55,9 @@ namespace Ryujinx.Cpu.Nce
 
         public ulong HostPageSize => _hostPageSize;
         public int HostPageCount => _hostTrackingMask.Length;
+        public bool StrictWx { get; }
 
-        public NcePagePermissionTable(ulong guestRegionStart, ulong guestRegionSize, ulong hostPageSize)
+        public NcePagePermissionTable(ulong guestRegionStart, ulong guestRegionSize, ulong hostPageSize, bool strictWx = false)
         {
             if (hostPageSize < GuestPageSize || (hostPageSize & (hostPageSize - 1)) != 0)
             {
@@ -73,6 +74,7 @@ namespace Ryujinx.Cpu.Nce
             _hostPageSize = hostPageSize;
             _hostPageShift = BitOperations.TrailingZeroCount(hostPageSize);
             _subPagesPerHostPage = (int)(hostPageSize >> GuestPageShift);
+            StrictWx = strictWx;
 
             int guestPages = checked((int)(guestRegionSize >> GuestPageShift));
             int hostPages = checked((int)(guestRegionSize >> _hostPageShift));
@@ -109,16 +111,25 @@ namespace Ryujinx.Cpu.Nce
         /// - the bitwise OR of all 4 KiB guest page permissions inside the host page,
         /// - the active GPU tracking restriction on that host page, and
         /// - whether any 4 KiB sub-page contains patched NCE executable code.
+        /// Under <paramref name="strictWx"/> (iOS 18.5+ where XNU silently downgrades RWX to RW),
+        /// executable host pages ALWAYS stay strictly <c>r-x</c> while writable neighbor sub-pages
+        /// are serviced via a dual-mapped <c>rw-</c> mirror + store-trap emulation.
         /// </summary>
         public static MemoryPermission ComputeEffectiveHostPermission(
             byte unionGuestRwx,
             byte trackingMask,
-            bool hasPatchedCode)
+            bool hasPatchedCode,
+            bool strictWx = false)
         {
             bool isExecutable = hasPatchedCode || (unionGuestRwx & PermExecute) != 0;
 
             if (isExecutable)
             {
+                if (strictWx)
+                {
+                    return MemoryPermission.ReadAndExecute;
+                }
+
                 // ARM64 instruction fetches on iOS require Read + Execute.
                 // Never strip Execute from a host page containing executable guest code.
                 bool allowWrite = (unionGuestRwx & PermWrite) != 0 && (trackingMask & PermWrite) != 0;
@@ -144,6 +155,28 @@ namespace Ryujinx.Cpu.Nce
         public bool ContainsHostPage(ulong va) => va >= _guestRegionStart && va < _guestRegionEnd;
 
         public int GetHostPageIndex(ulong va) => (int)((va - _guestRegionStart) >> _hostPageShift);
+
+        public bool IsGuestPageWritable(ulong va)
+        {
+            if (va < _guestRegionStart || va >= _guestRegionEnd)
+            {
+                return false;
+            }
+
+            int guestIdx = (int)((va - _guestRegionStart) >> GuestPageShift);
+            return (ReadGuestNibble(guestIdx) & PermWrite) != 0;
+        }
+
+        public bool IsHostPageMixedExecutableAndWritable(ulong hostPageVa)
+        {
+            if (!ContainsHostPage(hostPageVa))
+            {
+                return false;
+            }
+
+            GetHostPageUnionByIndex(GetHostPageIndex(hostPageVa), out byte unionRwx, out bool hasPatched);
+            return (hasPatched || (unionRwx & PermExecute) != 0) && (unionRwx & PermWrite) != 0;
+        }
 
         private byte ReadGuestNibble(int guestPageIndex)
         {
@@ -282,7 +315,7 @@ namespace Ryujinx.Cpu.Nce
             int h = GetHostPageIndex(hostPageVa);
             GetHostPageUnionByIndex(h, out unionGuestRwx, out hasPatchedCode);
             byte trackingMask = Volatile.Read(ref _hostTrackingMask[h]);
-            return ComputeEffectiveHostPermission(unionGuestRwx, trackingMask, hasPatchedCode);
+            return ComputeEffectiveHostPermission(unionGuestRwx, trackingMask, hasPatchedCode, StrictWx);
         }
 
         private void GetHostPageUnionByIndex(int hostPageIndex, out byte unionGuestRwx, out bool hasPatchedCode)
