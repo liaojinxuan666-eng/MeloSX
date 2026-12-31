@@ -106,7 +106,7 @@ protocol AnySettingProtocol {
     var name: String { get }
 }
 
-class Setting<T: Any>: Hashable, AnySettingProtocol {
+final class Setting<T>: Hashable, AnySettingProtocol {
     static func == (lhs: Setting<T>, rhs: Setting<T>) -> Bool {
         lhs.name == rhs.name && lhs.parent === rhs.parent
     }

@@ -31,8 +31,8 @@ jobs:
           ls -d /Applications/Xcode*.app || true
           XCODE_APP=""
           for candidate in \
-            "/Applications/Xcode_26.3.app" \
             "/Applications/Xcode_26.2.app" \
+            "/Applications/Xcode_26.3.app" \
             "/Applications/Xcode_26.1.app" \
             "/Applications/Xcode_26.0.app"
           do
@@ -88,6 +88,7 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
+            SWIFT_COMPILATION_MODE=singlefile \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
