@@ -176,6 +176,7 @@ class MainViewController: GCEventViewController {
         view.addSubview(host.view)
         host.didMove(toParent: self)
 
+        #if compiler(>=6.4)
         if #available(iOS 27.0, *) {
             let configuration = UISceneConfiguration()
             configuration.delegateClass = ExternalDisplaySceneDelegate.self
@@ -183,6 +184,7 @@ class MainViewController: GCEventViewController {
                 .externalNonInteractive(sceneConfiguration: configuration)
             )
         }
+        #endif
     }
 }
 
