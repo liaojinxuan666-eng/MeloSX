@@ -1,16 +1,19 @@
 using ARMeilleure.Memory;
 using Ryujinx.Common;
 using Ryujinx.Common.Logging;
+using Ryujinx.Memory;
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Ryujinx.Cpu.Nce
 {
     /// <summary>
     /// CPU context executing Switch ARM64 NSO code natively on Apple Silicon via MeloSX NCE.
-    /// Emits common ARM64 trampolines at the head of <see cref="NceMemoryManager"/>'s 16 MiB patch arena
-    /// and rewrites each loaded .text segment in-place before finalizing it RX.
+    /// Emits common ARM64 trampolines at the head of <see cref="NceMemoryManager"/>'s 16 MiB patch arena,
+    /// verifies live RX + mixed-page RWX execution on the host before launching guest code,
+    /// and rewrites each loaded .text segment in-place with iOS Mach JIT ownership promotion.
     /// </summary>
     public sealed unsafe class NceCpuContext : ICpuContext
     {
@@ -21,11 +24,13 @@ namespace Ryujinx.Cpu.Nce
         private readonly ulong _commonBrkVa;
         private readonly object _patchLock = new();
         private readonly HashSet<(ulong Start, ulong Size)> _patchedSegments = [];
+        private int _loggedFirstEntry;
         private bool _disposed;
 
         public NceCpuContext(NceMemoryManager memory)
         {
             _memory = memory;
+            NceExecutionContext.ResetSvcTrace();
 
             if (!NceDarwinSupport.EnsureInitialized(out string reason))
             {
@@ -34,17 +39,37 @@ namespace Ryujinx.Cpu.Nce
 
             byte[] trampolineBytes = NceTrampolineEmitter.Emit(NceDarwinSupport.TsdByteOffset, out NceTrampolineLayout layout);
 
-            if (!_memory.TryAllocatePatchArena((ulong)trampolineBytes.Length, out ulong trampolineVa, out ulong alignedSize))
+            // Append a tiny 2-instruction leaf self-test right after the common trampolines:
+            //   movz x0, #0x5358
+            //   ret
+            int selfTestOffset = trampolineBytes.Length;
+            ulong totalTrampolineBytes = (ulong)selfTestOffset + 8UL;
+
+            if (!_memory.TryAllocatePatchArena(totalTrampolineBytes, out ulong trampolineVa, out ulong alignedSize))
             {
                 throw new OutOfMemoryException("Failed to allocate NCE common trampoline page inside patch arena.");
             }
 
             trampolineBytes.CopyTo(new Span<byte>((void*)trampolineVa, trampolineBytes.Length));
+            uint* selfTestWords = (uint*)(trampolineVa + (ulong)selfTestOffset);
+            selfTestWords[0] = NceArm64Encoder.EncodeMovz(0, 0x5358, 0);
+            selfTestWords[1] = NceArm64Encoder.EncodeRet();
 
-            if (!_memory.FinalizeExecutableRange(trampolineVa, alignedSize, allowRwxFallback: true))
+            if (!_memory.FinalizePatchArenaRange(trampolineVa, alignedSize, MemoryPermission.ReadAndExecute))
             {
                 throw new InvalidOperationException("Failed to protect NCE common trampoline as executable (RX).");
             }
+
+            // Live RX self-test inside the actual NCE Patch Arena before launching any guest code.
+            var rxProbeFn = (delegate* unmanaged[Cdecl]<ulong>)(trampolineVa + (ulong)selfTestOffset);
+            ulong rxResult = rxProbeFn();
+            if (rxResult != 0x5358UL)
+            {
+                throw new InvalidOperationException($"NCE Patch Arena RX self-test mismatch (expected 0x5358, got 0x{rxResult:X}).");
+            }
+
+            // Live mixed-page RWX self-test (required for 16 KiB host pages sharing Switch .text and .data, e.g. rtld).
+            VerifyMixedPageRwxExecution();
 
             _enterGuestVa = trampolineVa + (ulong)layout.EnterGuestOffset;
             _commonSvcVa = trampolineVa + (ulong)layout.CommonSvcOffset;
@@ -57,7 +82,43 @@ namespace Ryujinx.Cpu.Nce
                 $"Active (1:1 VA 0x{_memory.WindowBase:X}, {_memory.WindowSize / (1024 * 1024 * 1024)} GiB)");
 
             Logger.Info?.Print(LogClass.Cpu,
-                $"MeloSX NCE initialized: window=[0x{_memory.WindowBase:X16}..0x{_memory.WindowEnd:X16}), enter=0x{_enterGuestVa:X16}, svc=0x{_commonSvcVa:X16}.");
+                $"MeloSX NCE initialized: window=[0x{_memory.WindowBase:X16}..0x{_memory.WindowEnd:X16}), " +
+                $"enter=0x{_enterGuestVa:X16}, svc=0x{_commonSvcVa:X16}, selfTest=RX+RWX OK.");
+        }
+
+        private void VerifyMixedPageRwxExecution()
+        {
+            ulong pageSize = MemoryBlock.GetPageSize();
+            if (!_memory.TryAllocatePatchArena(pageSize, out ulong probeVa, out ulong alignedSize))
+            {
+                throw new OutOfMemoryException("Failed to allocate NCE RWX probe page inside patch arena.");
+            }
+
+            uint* words = (uint*)probeVa;
+            words[0] = NceArm64Encoder.EncodeMovz(0, 0x5257, 0); // "RW"
+            words[1] = NceArm64Encoder.EncodeRet();
+
+            if (!_memory.FinalizePatchArenaRange(probeVa, alignedSize, MemoryPermission.ReadWriteExecute))
+            {
+                throw new InvalidOperationException("Host OS denied RWX protection on Mach JIT page (W^X enforced); falling back to LightningJIT.");
+            }
+
+            Logger.Info?.Print(LogClass.Cpu, $"MeloSX NCE verifying mixed-page RWX execution at 0x{probeVa:X16}...");
+
+            var rwxProbeFn = (delegate* unmanaged[Cdecl]<ulong>)probeVa;
+            ulong rwxResult = rwxProbeFn();
+            if (rwxResult != 0x5257UL)
+            {
+                throw new InvalidOperationException($"NCE mixed-page RWX self-test mismatch (expected 0x5257, got 0x{rwxResult:X}).");
+            }
+
+            // Also verify writing to data in the same 16 KiB RWX page succeeds without faulting.
+            ulong* dataSlot = (ulong*)(probeVa + pageSize - 16);
+            *dataSlot = 0x5358_4E43_4552_5758UL;
+            if (*dataSlot != 0x5358_4E43_4552_5758UL)
+            {
+                throw new InvalidOperationException("NCE mixed-page RWX data write verification failed.");
+            }
         }
 
         public IExecutionContext CreateExecutionContext(ExceptionCallbacks exceptionCallbacks)
@@ -66,8 +127,9 @@ namespace Ryujinx.Cpu.Nce
         }
 
         /// <summary>
-        /// Patches a loaded Switch NSO .text segment in-place and marks it executable (RX).
-        /// Called right after ProcessLoaderHelper writes .text into guest memory.
+        /// Patches a loaded Switch NSO .text segment in-place, promotes its enclosing 16 KiB host pages
+        /// to iOS Mach JIT ownership, and applies exact per-4 KiB union permissions (RX or RWX).
+        /// Called right after ProcessLoaderHelper writes .text/.rodata/.data and sets section permissions.
         /// </summary>
         public bool PatchExecutableSegment(ulong textStart, ulong textSize, ulong dataStart = ulong.MaxValue)
         {
@@ -83,8 +145,13 @@ namespace Ryujinx.Cpu.Nce
                     return true;
                 }
 
-                // Ensure .text is temporarily RW while applying in-place ARM64 branch rewrites.
-                _memory.Reprotect(textStart, textSize, Ryujinx.Memory.MemoryPermission.ReadAndWrite);
+                // Promote all overlapping 16 KiB host pages to executable-capable iOS Mach JIT memory
+                // (preserving adjacent .rodata / .data / .bss bytes) and make temporarily RW for patching.
+                if (!_memory.PrepareExecutableRangeForPatching(textStart, textSize))
+                {
+                    Logger.Error?.Print(LogClass.Cpu, $"MeloSX NCE failed to prepare executable pages at 0x{textStart:X16} (size=0x{textSize:X}).");
+                    return false;
+                }
 
                 Span<uint> guestWords = new((void*)textStart, (int)(textSize / 4));
                 int requiredPatchBytes = _patcher.ComputeRequiredPatchBytes(guestWords, out _);
@@ -110,40 +177,16 @@ namespace Ryujinx.Cpu.Nce
                     return false;
                 }
 
-                if (!_memory.FinalizeExecutableRange(patchSectionVa, alignedPatchSize, allowRwxFallback: true))
+                if (!_memory.FinalizePatchArenaRange(patchSectionVa, alignedPatchSize, MemoryPermission.ReadAndExecute))
                 {
                     Logger.Error?.Print(LogClass.Cpu, $"MeloSX NCE failed to mark patch section RX at 0x{patchSectionVa:X16}.");
                     return false;
                 }
 
-                ulong hostPageSize = Ryujinx.Memory.MemoryBlock.GetPageSize();
-                ulong textPageEnd = BitUtils.AlignUp(textStart + textSize, hostPageSize);
-                bool overlapsDataPage = dataStart < textPageEnd;
-
-                if (overlapsDataPage)
+                if (!_memory.FinalizePatchedCodeRange(textStart, textSize, out int rxPages, out int rwxPages))
                 {
-                    // Boundary 16 KiB page shared between .text/.rodata and .data requires RWX on that single page.
-                    ulong cleanEnd = BitUtils.AlignDown(dataStart, hostPageSize);
-                    if (cleanEnd > textStart && !_memory.FinalizeExecutableRange(textStart, cleanEnd - textStart, allowRwxFallback: true))
-                    {
-                        return false;
-                    }
-
-                    if (!NceDarwinSupport.TryProtect(cleanEnd, hostPageSize, Ryujinx.Memory.MemoryPermission.ReadWriteExecute))
-                    {
-                        Logger.Warning?.Print(LogClass.Cpu, $"MeloSX NCE: .text/.data 16 KiB boundary page at 0x{cleanEnd:X16} could not be marked RWX.");
-                        return false;
-                    }
-
-                    NceDarwinSupport.SysIcacheInvalidate((nint)cleanEnd, (nuint)hostPageSize);
-                }
-                else
-                {
-                    if (!_memory.FinalizeExecutableRange(textStart, textSize, allowRwxFallback: true))
-                    {
-                        Logger.Error?.Print(LogClass.Cpu, $"MeloSX NCE failed to mark .text RX at 0x{textStart:X16}.");
-                        return false;
-                    }
+                    Logger.Error?.Print(LogClass.Cpu, $"MeloSX NCE failed to finalize patched .text at 0x{textStart:X16}.");
+                    return false;
                 }
 
                 _patchedSegments.Add((textStart, textSize));
@@ -151,7 +194,8 @@ namespace Ryujinx.Cpu.Nce
 
                 Logger.Info?.Print(LogClass.Cpu,
                     $"MeloSX NCE patched .text [0x{textStart:X16}..0x{textStart + textSize:X16}): " +
-                    $"SVC={stats.SvcCount}, BRK={stats.BrkCount}, TLS={stats.TlsReadCount + stats.TlsWriteCount}, Timer={stats.TimerCount} ({stats.TotalStubBytes} B stubs).");
+                    $"SVC={stats.SvcCount}, BRK={stats.BrkCount}, TLS={stats.TlsReadCount + stats.TlsWriteCount}, Timer={stats.TimerCount} " +
+                    $"({stats.TotalStubBytes} B stubs, {rxPages} RX + {rwxPages} RWX host pages).");
 
                 return true;
             }
@@ -165,6 +209,13 @@ namespace Ryujinx.Cpu.Nce
             NceThreadContext* native = nceCtx.NativePtr;
             native->Pc = address;
             native->HostPthread = NceDarwinSupport.GetCurrentPthread();
+
+            if (Interlocked.CompareExchange(ref _loggedFirstEntry, 1, 0) == 0)
+            {
+                Logger.Info?.Print(LogClass.Cpu,
+                    $"MeloSX NCE entering first guest thread: pc=0x{address:X16}, sp=0x{native->Sp:X16}, " +
+                    $"x0=0x{native->X[0]:X16}, x1=0x{native->X[1]:X16}, tpidrro=0x{(ulong)native->TpidrroEl0:X16}.");
+            }
 
             NceDarwinSupport.SetCurrentThreadContext(native);
             try
@@ -186,7 +237,6 @@ namespace Ryujinx.Cpu.Nce
                 return;
             }
 
-            // Re-patch dynamically generated/modified Switch code (e.g. NROs or guest JIT) if inside NCE window.
             if (address >= _memory.GuestRegionStart && address + size <= _memory.GuestRegionEnd && _memory.IsRangeMapped(address, size))
             {
                 NceDarwinSupport.SysIcacheInvalidate((nint)address, (nuint)size);

@@ -2,6 +2,7 @@ using Ryujinx.Common;
 using Ryujinx.Common.Logging;
 using Ryujinx.Memory;
 using System;
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -18,13 +19,21 @@ namespace Ryujinx.Cpu.Nce
         private const int VmFlagsFixed = 0x0000;
         private const int VmFlagsOverwrite = 0x4000;
         private const int VmInheritShare = 0;
+        private const int VmInheritCopy = 1;
         private const int VmProtNone = 0;
         private const int VmProtRead = 1;
         private const int VmProtWrite = 2;
         private const int VmProtExecute = 4;
 
+        private const int MapMemLedgerTagged = 0x002000;
+        private const int MapMemNamedCreate = 0x020000;
+        private const int VmLedgerTagDefault = 0x00000001;
+        private const int VmLedgerFlagNoFootprint = 0x00000001;
+        private const uint TaskNull = 0;
+
         private const ulong Switch39BitLimit = 1UL << 39; // 512 GiB Switch 64-bit VA ceiling
         private const ulong TwoMiB = 2UL * 1024 * 1024;
+        private const ulong MaxMachEntryChunkSize = 128UL * 1024 * 1024;
 
         [LibraryImport("libSystem.dylib", EntryPoint = "mach_task_self")]
         private static partial uint MachTaskSelf();
@@ -51,6 +60,42 @@ namespace Ryujinx.Cpu.Nce
             out int curProtection,
             out int maxProtection,
             int inheritance);
+
+        [LibraryImport("libSystem.dylib", EntryPoint = "mach_make_memory_entry_64")]
+        private static partial int MachMakeMemoryEntry64(
+            uint targetTask,
+            ref ulong size,
+            ulong offset,
+            int permission,
+            out uint objectHandle,
+            uint parentEntry);
+
+        [LibraryImport("libSystem.dylib", EntryPoint = "mach_memory_entry_ownership")]
+        private static partial int MachMemoryEntryOwnership(
+            uint memEntry,
+            uint owner,
+            int ledgerTag,
+            int ledgerFlags);
+
+        [LibraryImport("libSystem.dylib", EntryPoint = "mach_vm_map")]
+        private static partial int MachVmMap(
+            uint targetTask,
+            ref ulong address,
+            ulong size,
+            ulong mask,
+            int flags,
+            uint objectHandle,
+            ulong offset,
+            int copy,
+            int curProtection,
+            int maxProtection,
+            int inheritance);
+
+        [LibraryImport("libSystem.dylib", EntryPoint = "mach_port_deallocate")]
+        private static partial int MachPortDeallocate(uint task, uint name);
+
+        [LibraryImport("libSystem.dylib", EntryPoint = "mprotect")]
+        private static partial int MprotectNative(nint addr, nuint len, int prot);
 
         [LibraryImport("libSystem.dylib", EntryPoint = "sys_icache_invalidate")]
         private static partial void SysIcacheInvalidateNative(nint start, nuint len);
@@ -83,7 +128,7 @@ namespace Ryujinx.Cpu.Nce
 
         /// <summary>
         /// Initializes the pthread TSD key and verifies Apple Darwin's inline <c>TPIDRRO_EL0</c> TSD offset
-        /// with a small dual-mapped ARM64 probe stub.
+        /// with a small ARM64 probe stub.
         /// </summary>
         public static bool EnsureInitialized(out string failureReason)
         {
@@ -92,6 +137,12 @@ namespace Ryujinx.Cpu.Nce
             if (!IsPlatformEligible)
             {
                 failureReason = "NCE requires ARM64 iOS or macOS.";
+                return false;
+            }
+
+            if (OperatingSystem.IsIOS() && MemoryBlock.DualMappedEnabled())
+            {
+                failureReason = "iOS Dual-Mapped TXM W^X mode requires LightningJIT.";
                 return false;
             }
 
@@ -358,9 +409,150 @@ namespace Ryujinx.Cpu.Nce
             return MachVmProtect(MachTaskSelf(), dstVa, size, 0, VmProtRead | VmProtWrite) == KernSuccess;
         }
 
+        /// <summary>
+        /// Allocates an executable-capable RW mapping at an exact host VA.
+        /// On iOS, uses the Mach memory-entry ownership workaround (<c>MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED</c>,
+        /// <c>VM_LEDGER_FLAG_NO_FOOTPRINT</c>, <c>max_protection = RWX</c>) so both RX and mixed-page RWX
+        /// mappings execute cleanly without counting against Jetsam footprint.
+        /// </summary>
+        public static bool TryAllocateExecutableRw(ulong dstVa, ulong size)
+        {
+            if (!IsPlatformEligible || size == 0)
+            {
+                return false;
+            }
+
+            if (!OperatingSystem.IsIOS())
+            {
+                return TryAllocateOverwriteRw(dstVa, size);
+            }
+
+            uint selfTask = MachTaskSelf();
+            ulong cursor = dstVa;
+            ulong remaining = size;
+
+            while (remaining > 0)
+            {
+                ulong chunkSize = Math.Min(remaining, MaxMachEntryChunkSize);
+                ulong entrySize = chunkSize;
+
+                int kr = MachMakeMemoryEntry64(
+                    selfTask,
+                    ref entrySize,
+                    0,
+                    MapMemNamedCreate | MapMemLedgerTagged | VmProtRead | VmProtWrite | VmProtExecute,
+                    out uint memEntry,
+                    0);
+
+                if (kr != KernSuccess || entrySize != chunkSize)
+                {
+                    if (memEntry != 0)
+                    {
+                        MachPortDeallocate(selfTask, memEntry);
+                    }
+
+                    Logger.Warning?.Print(LogClass.Cpu,
+                        $"MeloSX NCE: mach_make_memory_entry_64 failed at 0x{cursor:X16} (size=0x{chunkSize:X}, kr={kr}); falling back to mach_vm_allocate.");
+                    return TryAllocateOverwriteRw(dstVa, size);
+                }
+
+                try
+                {
+                    int ownerKr = MachMemoryEntryOwnership(memEntry, TaskNull, VmLedgerTagDefault, VmLedgerFlagNoFootprint);
+                    if (ownerKr != KernSuccess)
+                    {
+                        Logger.Warning?.Print(LogClass.Cpu,
+                            $"MeloSX NCE: mach_memory_entry_ownership failed at 0x{cursor:X16} (kr={ownerKr}); continuing with default ledger.");
+                    }
+
+                    ulong mapAddr = cursor;
+                    kr = MachVmMap(
+                        selfTask,
+                        ref mapAddr,
+                        chunkSize,
+                        0,
+                        VmFlagsFixed | VmFlagsOverwrite,
+                        memEntry,
+                        0,
+                        0,
+                        VmProtRead | VmProtWrite,
+                        VmProtRead | VmProtWrite | VmProtExecute,
+                        VmInheritCopy);
+
+                    if (kr != KernSuccess || mapAddr != cursor)
+                    {
+                        Logger.Warning?.Print(LogClass.Cpu,
+                            $"MeloSX NCE: mach_vm_map executable overwrite failed at 0x{cursor:X16} (kr={kr}, mapped=0x{mapAddr:X16}); falling back to mach_vm_allocate.");
+                        return TryAllocateOverwriteRw(dstVa, size);
+                    }
+                }
+                finally
+                {
+                    MachPortDeallocate(selfTask, memEntry);
+                }
+
+                cursor += chunkSize;
+                remaining -= chunkSize;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Promotes an already-populated host-page-aligned range into executable-capable iOS Mach JIT memory
+        /// while preserving its exact byte contents (and leaving it RW ready for in-place patching).
+        /// Processes in 256 KiB chunks to keep peak scratch memory tiny on 4GB iOS devices.
+        /// </summary>
+        public static bool TryReallocateExecutablePreservingContents(ulong dstVa, ulong size)
+        {
+            if (!IsPlatformEligible || size == 0)
+            {
+                return false;
+            }
+
+            if (!OperatingSystem.IsIOS())
+            {
+                return TryProtect(dstVa, size, MemoryPermission.ReadAndWrite);
+            }
+
+            const int MaxChunkBytes = 256 * 1024;
+            int rentSize = (int)Math.Min(size, (ulong)MaxChunkBytes);
+            byte[] backup = ArrayPool<byte>.Shared.Rent(rentSize);
+            try
+            {
+                ulong cursor = dstVa;
+                ulong remaining = size;
+
+                while (remaining > 0)
+                {
+                    int chunkLen = (int)Math.Min(remaining, (ulong)MaxChunkBytes);
+
+                    // Ensure current mapping is readable before snapshotting contents.
+                    TryProtect(cursor, (ulong)chunkLen, MemoryPermission.ReadAndWrite);
+                    new ReadOnlySpan<byte>((void*)cursor, chunkLen).CopyTo(backup.AsSpan(0, chunkLen));
+
+                    if (!TryAllocateExecutableRw(cursor, (ulong)chunkLen))
+                    {
+                        return false;
+                    }
+
+                    backup.AsSpan(0, chunkLen).CopyTo(new Span<byte>((void*)cursor, chunkLen));
+
+                    cursor += (ulong)chunkLen;
+                    remaining -= (ulong)chunkLen;
+                }
+
+                return true;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(backup);
+            }
+        }
+
         public static bool TryProtect(ulong va, ulong size, MemoryPermission permission)
         {
-            if (!IsPlatformEligible)
+            if (!IsPlatformEligible || size == 0)
             {
                 return false;
             }
@@ -375,7 +567,12 @@ namespace Ryujinx.Cpu.Nce
                 _ => VmProtRead | VmProtWrite,
             };
 
-            return MachVmProtect(MachTaskSelf(), va, size, 0, prot) == KernSuccess;
+            if (MachVmProtect(MachTaskSelf(), va, size, 0, prot) == KernSuccess)
+            {
+                return true;
+            }
+
+            return MprotectNative((nint)va, (nuint)size, prot) == 0;
         }
     }
 }

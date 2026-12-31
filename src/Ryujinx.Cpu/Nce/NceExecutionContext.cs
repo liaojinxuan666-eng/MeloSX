@@ -162,38 +162,76 @@ namespace Ryujinx.Cpu.Nce
             return returnTarget - 4;
         }
 
+        private static int _svcTraceCount;
+
+        internal static void ResetSvcTrace() => Interlocked.Exchange(ref _svcTraceCount, 0);
+
         [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
         private static void OnSupervisorCallNative(NceThreadContext* ctx, uint imm, ulong returnPadPc)
         {
-            ulong svcPc = RecoverGuestInstPcFromReturnPad(returnPadPc);
-            ctx->Pc = svcPc + 4;
-
-            if (GCHandle.FromIntPtr(ctx->ManagedHandle).Target is NceExecutionContext managed)
+            try
             {
-                managed._supervisorCallback?.Invoke(managed, svcPc, (int)imm);
+                ulong svcPc = RecoverGuestInstPcFromReturnPad(returnPadPc);
+                ctx->Pc = svcPc + 4;
+
+                int traceIdx = Interlocked.Increment(ref _svcTraceCount);
+                if (traceIdx <= 8)
+                {
+                    Ryujinx.Common.Logging.Logger.Info?.Print(Ryujinx.Common.Logging.LogClass.Cpu,
+                        $"MeloSX NCE SVC #{traceIdx}: id=0x{imm:X2} at pc=0x{svcPc:X16} (x0=0x{ctx->X[0]:X16}, x1=0x{ctx->X[1]:X16}).");
+                }
+
+                if (GCHandle.FromIntPtr(ctx->ManagedHandle).Target is NceExecutionContext managed)
+                {
+                    managed._supervisorCallback?.Invoke(managed, svcPc, (int)imm);
+                }
+            }
+            catch (Exception ex)
+            {
+                Ryujinx.Common.Logging.Logger.Error?.Print(Ryujinx.Common.Logging.LogClass.Cpu,
+                    $"MeloSX NCE unhandled exception in SVC 0x{imm:X2}: {ex}");
+                Volatile.Write(ref ctx->Running, 0);
             }
         }
 
         [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
         private static void OnBreakNative(NceThreadContext* ctx, uint imm, ulong returnPadPc)
         {
-            ulong brkPc = RecoverGuestInstPcFromReturnPad(returnPadPc);
-            ctx->Pc = brkPc + 4;
-
-            if (GCHandle.FromIntPtr(ctx->ManagedHandle).Target is NceExecutionContext managed)
+            try
             {
-                managed._breakCallback?.Invoke(managed, brkPc, (int)imm);
+                ulong brkPc = RecoverGuestInstPcFromReturnPad(returnPadPc);
+                ctx->Pc = brkPc + 4;
+
+                if (GCHandle.FromIntPtr(ctx->ManagedHandle).Target is NceExecutionContext managed)
+                {
+                    managed._breakCallback?.Invoke(managed, brkPc, (int)imm);
+                }
+            }
+            catch (Exception ex)
+            {
+                Ryujinx.Common.Logging.Logger.Error?.Print(Ryujinx.Common.Logging.LogClass.Cpu,
+                    $"MeloSX NCE unhandled exception in BRK 0x{imm:X2}: {ex}");
+                Volatile.Write(ref ctx->Running, 0);
             }
         }
 
         [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
         private static void OnInterruptNative(NceThreadContext* ctx)
         {
-            Volatile.Write(ref ctx->Interrupted, 0);
-
-            if (GCHandle.FromIntPtr(ctx->ManagedHandle).Target is NceExecutionContext managed)
+            try
             {
-                managed._interruptCallback?.Invoke(managed);
+                Volatile.Write(ref ctx->Interrupted, 0);
+
+                if (GCHandle.FromIntPtr(ctx->ManagedHandle).Target is NceExecutionContext managed)
+                {
+                    managed._interruptCallback?.Invoke(managed);
+                }
+            }
+            catch (Exception ex)
+            {
+                Ryujinx.Common.Logging.Logger.Error?.Print(Ryujinx.Common.Logging.LogClass.Cpu,
+                    $"MeloSX NCE unhandled exception in InterruptHandler: {ex}");
+                Volatile.Write(ref ctx->Running, 0);
             }
         }
 

@@ -263,5 +263,105 @@ namespace Ryujinx.Tests
             }
 #pragma warning restore CA1416
         }
+
+        [Test]
+        public void NcePagePermissionTable_PreservesMixed16KiBHostPagePermissions()
+        {
+            const ulong regionStart = 0x0000_0005_0100_0000UL;
+            const ulong hostPage = 16 * 1024;
+            const ulong guestPage = 4 * 1024;
+
+            NcePagePermissionTable table = new(regionStart, 32 * 1024 * 1024, hostPage);
+
+            // Case 1: rtld fits inside a single 16 KiB host page (.text RX + .rodata R + .data RW) -> RWX.
+            table.SetGuestRangePermission(regionStart, 2 * guestPage, MemoryPermission.ReadAndExecute, markPatchedCode: true);
+            table.SetGuestRangePermission(regionStart + 2 * guestPage, guestPage, MemoryPermission.Read);
+            table.SetGuestRangePermission(regionStart + 3 * guestPage, guestPage, MemoryPermission.ReadAndWrite);
+
+            Assert.That(
+                table.GetEffectiveHostPermission(regionStart, out byte rtldUnion, out bool rtldPatched),
+                Is.EqualTo(MemoryPermission.ReadWriteExecute));
+            Assert.That(rtldPatched, Is.True);
+            Assert.That(rtldUnion, Is.EqualTo(NcePagePermissionTable.PermRwxMask));
+
+            // Case 2: Mii Maker Image 1 .data/.bss [0x501C20000..0x501C23000) + Image 2 .text [0x501C23000..0x501C24000).
+            const ulong boundaryHostPage = 0x0000_0005_01C2_0000UL;
+            table.SetGuestRangePermission(boundaryHostPage, 3 * guestPage, MemoryPermission.ReadAndWrite);
+            table.SetGuestRangePermission(boundaryHostPage + 3 * guestPage, guestPage, MemoryPermission.ReadAndExecute, markPatchedCode: true);
+
+            Assert.That(
+                table.GetEffectiveHostPermission(boundaryHostPage, out _, out bool boundaryPatched),
+                Is.EqualTo(MemoryPermission.ReadWriteExecute),
+                "Image 2 .text must NEVER strip Write permission from Image 1 .data sharing the same 16 KiB host page.");
+            Assert.That(boundaryPatched, Is.True);
+
+            // Case 3: Pure .text + .rodata boundary stays RX (never needs Write).
+            const ulong roBoundaryHostPage = 0x0000_0005_0139_0000UL;
+            table.SetGuestRangePermission(roBoundaryHostPage, guestPage, MemoryPermission.ReadAndExecute, markPatchedCode: true);
+            table.SetGuestRangePermission(roBoundaryHostPage + guestPage, 3 * guestPage, MemoryPermission.Read);
+            Assert.That(
+                table.GetEffectiveHostPermission(roBoundaryHostPage, out _, out _),
+                Is.EqualTo(MemoryPermission.ReadAndExecute));
+
+            // Case 4: svcMapMemory marking one 4 KiB sub-page None next to live RW heap keeps host page RW.
+            const ulong heapHostPage = 0x0000_0005_0200_0000UL;
+            table.SetGuestRangePermission(heapHostPage, 4 * guestPage, MemoryPermission.ReadAndWrite);
+            table.SetGuestRangePermission(heapHostPage + guestPage, guestPage, MemoryPermission.None);
+            Assert.That(
+                table.GetEffectiveHostPermission(heapHostPage, out _, out _),
+                Is.EqualTo(MemoryPermission.ReadAndWrite));
+        }
+
+        [Test]
+        public void NcePagePermissionTable_GpuTrackingNeverStripsExecuteAndPreventsInfiniteFaultLoops()
+        {
+            const ulong regionStart = 0x0000_0005_0100_0000UL;
+            const ulong hostPage = 16 * 1024;
+            const ulong guestPage = 4 * 1024;
+
+            NcePagePermissionTable table = new(regionStart, 4 * 1024 * 1024, hostPage);
+
+            // Mixed RWX page under GPU write-tracking (Read) -> drops Write to RX, NEVER strips Execute!
+            table.SetGuestRangePermission(regionStart, guestPage, MemoryPermission.ReadAndExecute, markPatchedCode: true);
+            table.SetGuestRangePermission(regionStart + guestPage, guestPage, MemoryPermission.ReadAndWrite);
+
+            table.SetHostTrackingPermission(regionStart, MemoryPermission.Read);
+            Assert.That(
+                table.GetEffectiveHostPermission(regionStart, out _, out _),
+                Is.EqualTo(MemoryPermission.ReadAndExecute));
+
+            // Even GPU None tracking on an executable host page must preserve RX so instruction fetch never deadlocks.
+            table.SetHostTrackingPermission(regionStart, MemoryPermission.None);
+            Assert.That(
+                table.GetEffectiveHostPermission(regionStart, out _, out _),
+                Is.EqualTo(MemoryPermission.ReadAndExecute));
+
+            // Clearing GPU tracking restores full RWX (NOT RW!).
+            table.SetHostTrackingPermission(regionStart, MemoryPermission.ReadAndWrite);
+            Assert.That(
+                table.GetEffectiveHostPermission(regionStart, out _, out _),
+                Is.EqualTo(MemoryPermission.ReadWriteExecute));
+
+            // Pure data page respects GPU tracking (RW -> Read -> None -> RW).
+            ulong dataHostPage = regionStart + hostPage;
+            table.SetGuestRangePermission(dataHostPage, hostPage, MemoryPermission.ReadAndWrite);
+            table.SetHostTrackingPermission(dataHostPage, MemoryPermission.Read);
+            Assert.That(table.GetEffectiveHostPermission(dataHostPage, out _, out _), Is.EqualTo(MemoryPermission.Read));
+            table.SetHostTrackingPermission(dataHostPage, MemoryPermission.None);
+            Assert.That(table.GetEffectiveHostPermission(dataHostPage, out _, out _), Is.EqualTo(MemoryPermission.None));
+            table.SetHostTrackingPermission(dataHostPage, MemoryPermission.ReadAndWrite);
+            Assert.That(table.GetEffectiveHostPermission(dataHostPage, out _, out _), Is.EqualTo(MemoryPermission.ReadAndWrite));
+
+            // One-shot repair guard succeeds once and refuses infinite retries until permissions change.
+            Assert.That(table.TryConsumeOneShotRepair(dataHostPage), Is.True);
+            Assert.That(table.TryConsumeOneShotRepair(dataHostPage), Is.False);
+            table.SetHostTrackingPermission(dataHostPage, MemoryPermission.Read);
+            Assert.That(table.TryConsumeOneShotRepair(dataHostPage), Is.True);
+
+            // Unmapping all sub-pages clears host page back to None.
+            table.ClearGuestRange(dataHostPage, hostPage);
+            Assert.That(table.GetEffectiveHostPermission(dataHostPage, out _, out _), Is.EqualTo(MemoryPermission.None));
+            Assert.That(table.GetHostTrackingMask(dataHostPage), Is.EqualTo(NcePagePermissionTable.TrackMaskRw));
+        }
     }
 }
