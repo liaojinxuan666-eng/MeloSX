@@ -25,6 +25,7 @@ extension Options: Codable {
         case antiAliasing, scalingFilter, scalingFilterLevel, metalFxUpscaleFactor
         case enableHostMemoryBudgetTracking
         case expandRAM, ignoreMissingServices
+        case enableNce, enableLowMemorySurvival, tpuModeLevel, tpuOffloadBackend, tpuSharpenStrength
         case inputPath
     }
     
@@ -88,6 +89,11 @@ extension Options: Codable {
         try c.encode(enableHostMemoryBudgetTracking, forKey: .enableHostMemoryBudgetTracking)
         try c.encode(expandRAM,                  forKey: .expandRAM)
         try c.encode(ignoreMissingServices,      forKey: .ignoreMissingServices)
+        try c.encode(enableNce,                  forKey: .enableNce)
+        try c.encode(enableLowMemorySurvival,    forKey: .enableLowMemorySurvival)
+        try c.encode(tpuModeLevel.rawValue,      forKey: .tpuModeLevel)
+        try c.encode(tpuOffloadBackend.rawValue, forKey: .tpuOffloadBackend)
+        try c.encode(tpuSharpenStrength,         forKey: .tpuSharpenStrength)
     }
     
     init(from decoder: Decoder) throws {
@@ -104,6 +110,7 @@ extension Options: Codable {
         
         inputPath = ""
         
+        let isLowRamHost = ProcessInfo.processInfo.physicalMemory <= (4608 * 1024 * 1024)
         
         listInputProfiles          = try c.decodeIfPresent(Bool.self,   forKey: .listInputProfiles)        ?? false
         listInputIds               = try c.decodeIfPresent(Bool.self,   forKey: .listInputIds)             ?? false
@@ -144,6 +151,12 @@ extension Options: Codable {
         enableHostMemoryBudgetTracking = try c.decodeIfPresent(Bool.self, forKey: .enableHostMemoryBudgetTracking) ?? true
         expandRAM                  = try c.decodeIfPresent(Bool.self,   forKey: .expandRAM)                ?? false
         ignoreMissingServices      = try c.decodeIfPresent(Bool.self,   forKey: .ignoreMissingServices)    ?? false
+        enableNce                  = try c.decodeIfPresent(Bool.self,   forKey: .enableNce)                ?? true
+        enableLowMemorySurvival    = try c.decodeIfPresent(Bool.self,   forKey: .enableLowMemorySurvival)  ?? isLowRamHost
+        tpuModeLevel               = try decodeCase(MeloSXTpuMode.self, forKey: .tpuModeLevel, default: isLowRamHost ? .balanced : .off)
+        tpuOffloadBackend          = try decodeCase(MeloSXTpuBackend.self, forKey: .tpuOffloadBackend, default: .auto)
+        let decodedSharpen         = try c.decodeIfPresent(Float.self,  forKey: .tpuSharpenStrength)       ?? 0.35
+        tpuSharpenStrength         = min(1.0, max(0.0, decodedSharpen))
         
         controllerType1        = try decodeCase(ControllerType.self, forKey: .controllerType1, default: .none)
         controllerType2        = try decodeCase(ControllerType.self, forKey: .controllerType2, default: .none)

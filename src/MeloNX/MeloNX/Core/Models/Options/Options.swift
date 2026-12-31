@@ -213,12 +213,53 @@ struct Options {
     // Hacks
     var expandRAM: Bool = false
     var ignoreMissingServices: Bool = false
+
+    // MeloSX Engine (NCE, TPU Offload & 4GB Survival)
+    var enableNce: Bool = true
+    var enableLowMemorySurvival: Bool = ProcessInfo.processInfo.physicalMemory <= (4608 * 1024 * 1024)
+    var tpuModeLevel: MeloSXTpuMode = ProcessInfo.processInfo.physicalMemory <= (4608 * 1024 * 1024) ? .balanced : .off
+    var tpuOffloadBackend: MeloSXTpuBackend = .auto
+    var tpuSharpenStrength: Float = 0.35
     
     // Value
     var inputPath: String
     
     init(inputPath: String) {
         self.inputPath = inputPath
+    }
+
+    /// One-tap preset tuned for 4GB / Apple A12–A14 devices (maximum Jetsam survival + 75% GPU fillrate reduction).
+    mutating func applyMeloSXA12SurvivalPreset() {
+        enableNce = true
+        enableLowMemorySurvival = true
+        tpuModeLevel = .ultra
+        tpuOffloadBackend = .cpuSystolic
+        tpuSharpenStrength = 0.45
+        scalingFilter = .tpuOffload
+        resScale = 0.50
+        maxAnisotropy = 1.0
+        antiAliasing = .none
+        enableTextureRecompression = true
+        enableHostMemoryBudgetTracking = true
+        disableDockedMode = true
+        disableShaderCache = true
+        expandRAM = false
+    }
+
+    /// One-tap balanced TPU preset (ARM64 NCE + 0.67x GPU render + automatic TPU offload).
+    mutating func applyMeloSXBalancedTpuPreset() {
+        enableNce = true
+        enableLowMemorySurvival = ProcessInfo.processInfo.physicalMemory <= (4608 * 1024 * 1024)
+        tpuModeLevel = .balanced
+        tpuOffloadBackend = .auto
+        tpuSharpenStrength = 0.30
+        scalingFilter = .tpuOffload
+        resScale = 0.67
+        maxAnisotropy = 2.0
+        antiAliasing = .none
+        enableTextureRecompression = true
+        enableHostMemoryBudgetTracking = true
+        disableDockedMode = true
     }
     
     func controllerType(for index: Int) -> ControllerType? {
@@ -386,6 +427,12 @@ struct Options {
 
         n.pointee.ExpandRAM             = expandRAM
         n.pointee.IgnoreMissingServices = ignoreMissingServices
+
+        n.pointee.EnableNce               = enableNce
+        n.pointee.EnableLowMemorySurvival = enableLowMemorySurvival
+        n.pointee.TpuModeLevel            = tpuModeLevel.rawValue
+        n.pointee.TpuOffloadBackend       = tpuOffloadBackend.rawValue
+        n.pointee.TpuSharpenStrength      = tpuSharpenStrength
         
         n.pointee.InputPath = utf8(inputPath)
         

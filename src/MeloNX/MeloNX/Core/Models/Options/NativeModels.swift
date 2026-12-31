@@ -249,7 +249,7 @@ extension ScalingFilter: CaseIterable, Identifiable {
     public var id: Int { Int(self.rawValue) }
     
     public static var allCases: [ScalingFilter] {
-        var filters: [ScalingFilter] = [.bilinear, .nearest, .fsr, .area]
+        var filters: [ScalingFilter] = [.bilinear, .nearest, .fsr, .area, .tpuOffload]
 
         if #available(iOS 16.0, *), MetalFxBridge.isSupported {
             filters.append(.metalFx)
@@ -265,7 +265,40 @@ extension ScalingFilter: CaseIterable, Identifiable {
         case .fsr: return String(localized: "FSR")
         case .area: return String(localized: "Area")
         case .metalFx: return String(localized: "MetalFX")
+        case .tpuOffload: return String(localized: "TPU Offload")
         default: return String(localized: "Unknown")
+        }
+    }
+}
+
+enum MeloSXTpuMode: Int32, Codable, CaseIterable, Identifiable {
+    case off = 0
+    case balanced = 1
+    case ultra = 2
+
+    var id: Int32 { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .off: return String(localized: "Off")
+        case .balanced: return String(localized: "Balanced (0.67x, ~55% GPU Save)")
+        case .ultra: return String(localized: "Ultra (0.50x, ~75% GPU Save)")
+        }
+    }
+}
+
+enum MeloSXTpuBackend: Int32, Codable, CaseIterable, Identifiable {
+    case auto = 0
+    case cpuSystolic = 1
+    case mpsFp16 = 2
+
+    var id: Int32 { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return String(localized: "Auto (A12/4GB -> CPU-AMX)")
+        case .cpuSystolic: return String(localized: "CPU-AMX Systolic (0% GPU)")
+        case .mpsFp16: return String(localized: "MPS FP16 Hybrid")
         }
     }
 }

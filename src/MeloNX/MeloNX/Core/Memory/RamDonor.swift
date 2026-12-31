@@ -64,15 +64,16 @@ enum RamDonor {
             return true
         }
         
+        let isLowRamDevice = ProcessInfo.processInfo.physicalMemory <= (4608 * mib)
         let requestedGuest: UInt64 = isEnabled ? bytes : 0
-        let requestedGpu: UInt64 = gpuBuffersEnabled ? 512 * mib : 0
+        let requestedGpu: UInt64 = gpuBuffersEnabled ? (isLowRamDevice ? 256 * mib : 512 * mib) : 0
         let requested = requestedGuest + requestedGpu
         
         mlx_ram_donor_set_kill_after_mapping(killDonorsAfterMapping)
-        
+        mlx_ram_donor_set_max_donors(isLowRamDevice ? 8 : 4)
         
         var granted: UInt64 = 0
-        let minimum = min(requested, 256 * mib)
+        let minimum = min(requested, 64 * mib)
         
         guard let mapped = mlx_ram_donor_acquire_up_to(requested, minimum, &granted),
               granted > 0 else {

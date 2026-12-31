@@ -225,6 +225,21 @@ namespace Ryujinx.HLE
         /// <remarks>This cannot be changed after <see cref="Switch"/> instantiation.</remarks>
         public EnabledDirtyHack[] Hacks { internal get; set; }
 
+        /// <summary>
+        /// Enables MeloSX ARM64 Native Code Execution (NCE) for 64-bit titles on Apple Silicon.
+        /// </summary>
+        public bool EnableNce { get; set; }
+
+        /// <summary>
+        /// Enables MeloSX Google TPU-inspired GPU dataflow &amp; ANE/CoreML offload mode.
+        /// </summary>
+        public bool EnableTpuMode { get; set; }
+
+        /// <summary>
+        /// Forces MeloSX 4GB / A12 Low-RAM Survival memory profile.
+        /// </summary>
+        public bool EnableLowMemorySurvival { get; set; }
+
         public HleConfiguration(MemoryConfiguration memoryConfiguration,
                                 SystemLanguage systemLanguage,
                                 RegionCode region,

@@ -1,0 +1,148 @@
+name: Build MeloSX iOS IPA & TrollStore TIPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish a GitHub Release with the built IPA & TIPA"
+        required: false
+        default: "false"
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    name: Build MeloSX (.NET 10 NativeAOT + Xcode iOS)
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout MeloSX
+        uses: actions/checkout@v4
+
+      - name: Select Xcode & Inspect Environment
+        run: |
+          echo "Available Xcode installations:"
+          ls -d /Applications/Xcode*.app || true
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Verify .NET Version
+        run: |
+          dotnet --info
+          echo "DOTNET_ROOT=$DOTNET_ROOT"
+
+      - name: Run MeloSX Core Unit Tests
+        run: |
+          dotnet test src/Ryujinx.Tests/Ryujinx.Tests.csproj -c Release --nologo --filter "FullyQualifiedName~MeloSXTests"
+
+      - name: Publish Ryujinx.Library NativeAOT (ios-arm64)
+        run: |
+          dotnet publish -c Release -r ios-arm64 -p:ExtraDefineConstants=DISABLE_UPDATER src/Ryujinx.Library --self-contained true
+          ls -lh src/Ryujinx.Library/bin/Release/net10.0/ios-arm64/native/Ryujinx.Library.dylib
+          touch .melosx-prebuilt-native
+
+      - name: Resolve Swift Packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project src/MeloNX/MeloNX.xcodeproj \
+            -scheme MeloNX \
+            -derivedDataPath build/DerivedData
+
+      - name: Build MeloSX iOS App & RAM Donor Extension
+        run: |
+          xcodebuild \
+            -project src/MeloNX/MeloNX.xcodeproj \
+            -scheme MeloNX \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package MeloSX-unsigned.ipa and MeloSX-TrollStore.tipa
+        run: |
+          set -euo pipefail
+          rm -f .melosx-prebuilt-native
+
+          APP_SRC="build/DerivedData/Build/Products/Release-iphoneos/MeloNX.app"
+          if [ ! -d "$APP_SRC" ]; then
+            echo "ERROR: Built app not found at $APP_SRC"
+            find build/DerivedData/Build/Products -maxdepth 3
+            exit 1
+          fi
+
+          echo "Verifying embedded Ryujinx.Library.dylib and MeloNXRamDonor.appex..."
+          ls -lh "$APP_SRC/Frameworks/Ryujinx.Library.dylib"
+          ls -ld "$APP_SRC/PlugIns/MeloNXRamDonor.appex"
+
+          mkdir -p build/dist build/ipa_unsigned/Payload build/tipa_trollstore/Payload
+
+          # 1. Standard unsigned IPA (SideStore / AltStore / PlumeImpactor / LiveContainer)
+          cp -R "$APP_SRC" build/ipa_unsigned/Payload/MeloSX.app
+          (cd build/ipa_unsigned && zip -qr ../dist/MeloSX-unsigned.ipa Payload)
+
+          # 2. TrollStore / Rootless Jailbreak TIPA (ad-hoc signed with DER entitlements)
+          cp -R "$APP_SRC" build/tipa_trollstore/Payload/MeloSX.app
+          TAPP="build/tipa_trollstore/Payload/MeloSX.app"
+
+          # Ad-hoc sign embedded dylibs and frameworks first
+          if [ -d "$TAPP/Frameworks" ]; then
+            find "$TAPP/Frameworks" -maxdepth 2 \( -name "*.dylib" -o -name "*.framework" \) -print0 | while IFS= read -r -d '' fw; do
+              codesign --force --sign - "$fw"
+            done
+          fi
+
+          # Sign MeloNXRamDonor.appex with TrollStore memory entitlements
+          codesign --force --sign - \
+            --generate-entitlement-der \
+            --entitlements distribution/ios/MeloSXRamDonor-TrollStore.entitlements \
+            "$TAPP/PlugIns/MeloNXRamDonor.appex"
+
+          # Sign main MeloSX.app with TrollStore JIT + memory entitlements
+          codesign --force --sign - \
+            --generate-entitlement-der \
+            --entitlements distribution/ios/MeloSX-TrollStore.entitlements \
+            "$TAPP"
+
+          echo "Verifying embedded TrollStore entitlements:"
+          codesign -dv --entitlements - "$TAPP"
+
+          (cd build/tipa_trollstore && zip -qr ../dist/MeloSX-TrollStore.tipa Payload)
+          ls -lh build/dist/
+
+      - name: Upload MeloSX IPA & TIPA Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeloSX-iOS-Packages
+          path: |
+            build/dist/MeloSX-unsigned.ipa
+            build/dist/MeloSX-TrollStore.tipa
+          retention-days: 30
+
+      - name: Create GitHub Release (Optional)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="melosx-v2.7.1-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" \
+            build/dist/MeloSX-unsigned.ipa \
+            build/dist/MeloSX-TrollStore.tipa \
+            --title "MeloSX $TAG (NCE + TPU Offload + 4GB/A12 Survival)" \
+            --notes "Automated cloud build of MeloSX containing both unsigned IPA (SideStore/PlumeImpactor) and pre-entitled TrollStore/Rootless TIPA."

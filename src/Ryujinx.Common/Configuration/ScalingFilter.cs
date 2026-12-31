@@ -9,6 +9,7 @@ namespace Ryujinx.Common.Configuration
         Nearest,
         Fsr,
         Area,
-        MetalFx
+        MetalFx,
+        TpuOffload
     }
 }

@@ -231,6 +231,8 @@ struct PerGameSettingsView: View {
     
     var graphicsForm: some View {
         Form {
+            MeloSXSettingsSection(options: config)
+
             // Resolution Scale
             Section {
                 if nativeSettingsManager.allowCustomResValue.value {
@@ -315,7 +317,7 @@ struct PerGameSettingsView: View {
 
                 Picker("Scaling Filter", selection: config.scalingFilter) {
                     ForEach(ScalingFilter.allCases.filter {
-                        config.wrappedValue.graphicsBackend == .vulkan || $0 != .metalFx
+                        config.wrappedValue.graphicsBackend == .vulkan || ($0 != .metalFx && $0 != .tpuOffload)
                     }, id: \.self) { filter in
                         Text(filter.displayName).tag(filter)
                     }

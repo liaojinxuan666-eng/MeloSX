@@ -194,6 +194,8 @@ struct MetalViewRepresentable: UIViewRepresentable {
             
             view.framebufferOnly = false
 
+            TpuUpscaleBridge.registerCallbacks()
+
             if #available(iOS 16.0, *) {
                 MetalFxBridge.registerCallbacks()
             }

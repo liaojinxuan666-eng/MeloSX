@@ -106,11 +106,12 @@ typedef enum __attribute__((enum_extensibility(open))) AntiAliasing {
 } AntiAliasing;
 
 typedef enum __attribute__((enum_extensibility(open))) ScalingFilter {
-    ScalingFilter_Bilinear = 0,
-    ScalingFilter_Nearest  = 1,
-    ScalingFilter_Fsr      = 2,
-    ScalingFilter_Area     = 3,
-    ScalingFilter_MetalFx  = 4,
+    ScalingFilter_Bilinear   = 0,
+    ScalingFilter_Nearest    = 1,
+    ScalingFilter_Fsr        = 2,
+    ScalingFilter_Area       = 3,
+    ScalingFilter_MetalFx    = 4,
+    ScalingFilter_TpuOffload = 5,
 } ScalingFilter;
 
 typedef enum __attribute__((enum_extensibility(open))) GraphicsBackend {
@@ -228,6 +229,12 @@ typedef struct OptionsNative {
 
     bool   ExpandRAM;
     bool   IgnoreMissingServices;
+
+    bool   EnableNce;
+    bool   EnableLowMemorySurvival;
+    int32_t TpuModeLevel;
+    int32_t TpuOffloadBackend;
+    float  TpuSharpenStrength;
 
     char*  InputPath;
 } OptionsNative;

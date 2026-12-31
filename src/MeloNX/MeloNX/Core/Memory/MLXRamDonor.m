@@ -42,7 +42,27 @@ extern kern_return_t mach_vm_region_recurse(vm_map_read_t target, mach_vm_addres
 #define VM_FLAGS_OVERWRITE 0x4000
 #endif
 
-static const uint64_t MLXDonorHeadroom = 256ull * 1024ull * 1024ull;
+static uint64_t MLXComputeDonorHeadroom(uint64_t budget)
+{
+    const uint64_t mib = 1024ull * 1024ull;
+
+    if (budget >= 1024ull * mib)
+    {
+        return 128ull * mib;
+    }
+
+    if (budget >= 256ull * mib)
+    {
+        return 64ull * mib;
+    }
+
+    if (budget >= 96ull * mib)
+    {
+        return 32ull * mib;
+    }
+
+    return 16ull * mib;
+}
 
 #pragma mark - Region bookkeeping
 
@@ -392,11 +412,11 @@ static MLXRamDonor *sharedDonor;
 
     while (offset < size)
     {
-        const uint64_t length = MIN(MLX_DONOR_CHUNK_SIZE, size - offset);
+        uint64_t length = MIN(MLX_DONOR_CHUNK_SIZE, size - offset);
 
-        MLXDonorSlot *slot = [self slotWithRoomFor:length in:slots];
+        MLXDonorSlot *slot = [self slotWithRoomFor:&length in:slots];
 
-        if (!slot || ![self mapChunkOfSize:length from:slot into:region at:base + offset])
+        if (!slot || length == 0 || ![self mapChunkOfSize:length from:slot into:region at:base + offset])
         {
             if (!slot)
             {
@@ -517,32 +537,53 @@ static MLXRamDonor *sharedDonor;
     return YES;
 }
 
-- (nullable MLXDonorSlot *)slotWithRoomFor:(uint64_t)length
+- (nullable MLXDonorSlot *)slotWithRoomFor:(uint64_t *)lengthPtr
                                         in:(NSMutableArray<MLXDonorSlot *> *)slots
 {
+    const uint64_t desired = *lengthPtr;
+
     for (NSUInteger i = 0; i < slots.count; i++)
     {
         MLXDonorSlot *slot = slots[self.nextDonor++ % slots.count];
 
-        if (slot.remaining >= length)
+        if (slot.remaining >= desired)
         {
             return slot;
         }
     }
 
-    if (slots.count >= self.maxDonors)
+    if (slots.count < self.maxDonors && [self addSlotForNextDonorTo:slots])
     {
-        return nil;
+        MLXDonorSlot *added = slots.lastObject;
+
+        if (added.remaining >= desired)
+        {
+            return added;
+        }
     }
 
-    if (![self addSlotForNextDonorTo:slots])
+    // Harvest partial tail capacity (>= MLX_DONOR_MIN_CHUNK_SIZE) from constrained 4GB donors instead of dropping it.
+    const uint64_t pageMask = (uint64_t)vm_page_size - 1;
+    MLXDonorSlot *bestPartial = nil;
+    uint64_t bestPartialSize = 0;
+
+    for (MLXDonorSlot *slot in slots)
     {
-        return nil;
+        uint64_t candidate = MIN(slot.remaining, desired) & ~pageMask;
+        if (candidate >= MLX_DONOR_MIN_CHUNK_SIZE && candidate > bestPartialSize)
+        {
+            bestPartial = slot;
+            bestPartialSize = candidate;
+        }
     }
 
-    MLXDonorSlot *added = slots.lastObject;
+    if (bestPartial)
+    {
+        *lengthPtr = bestPartialSize;
+        return bestPartial;
+    }
 
-    return added.remaining >= length ? added : nil;
+    return nil;
 }
 
 - (BOOL)addSlotForNextDonorTo:(NSMutableArray<MLXDonorSlot *> *)slots
@@ -574,18 +615,21 @@ static MLXRamDonor *sharedDonor;
     }
 
     const uint64_t budget = [self availableMemoryForConnection:connection];
+    const uint64_t headroom = MLXComputeDonorHeadroom(budget);
+    const uint64_t pageMask = (uint64_t)vm_page_size - 1;
 
     MLXDonorSlot *slot = [MLXDonorSlot new];
     slot.connection = connection;
-    slot.remaining = budget > MLXDonorHeadroom ? budget - MLXDonorHeadroom : 0;
+    slot.remaining = budget > headroom ? ((budget - headroom) & ~pageMask) : 0;
 
     [slots addObject:slot];
 
-    NSLog(@"Donor %lu reports %llu MB available, will use up to %llu MB of it",
+    NSLog(@"Donor %lu reports %llu MB available (headroom %llu MB), will use up to %llu MB of it",
           (unsigned long)slots.count, budget / (1024 * 1024),
+          headroom / (1024 * 1024),
           slot.remaining / (1024 * 1024));
 
-    return slot.remaining > 0;
+    return slot.remaining >= MLX_DONOR_MIN_CHUNK_SIZE;
 }
 
 - (void)tearDownRegion:(MLXDonatedRegion *)region
@@ -794,6 +838,12 @@ void mlx_ram_donor_shutdown(void)
 void mlx_ram_donor_set_kill_after_mapping(bool enabled)
 {
     MLXRamDonor.shared.killDonorsAfterMapping = enabled;
+}
+
+void mlx_ram_donor_set_max_donors(uint32_t maxDonors)
+{
+    uint32_t clamped = maxDonors < 1 ? 1 : (maxDonors > 16 ? 16 : maxDonors);
+    MLXRamDonor.shared.maxDonors = clamped;
 }
 
 void mlx_ram_donor_kill_processes(void)

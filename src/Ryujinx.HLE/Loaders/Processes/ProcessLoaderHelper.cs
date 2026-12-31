@@ -11,6 +11,7 @@ using LibHac.Tools.FsSystem;
 using LibHac.Tools.FsSystem.NcaUtils;
 using Ryujinx.Common;
 using Ryujinx.Common.Logging;
+using Ryujinx.Cpu.Nce;
 using Ryujinx.HLE.HOS;
 using Ryujinx.HLE.HOS.Kernel;
 using Ryujinx.HLE.HOS.Kernel.Common;
@@ -248,7 +249,37 @@ namespace Ryujinx.HLE.Loaders.Processes
 
             ulong argsStart = 0;
             uint argsSize = 0;
-            ulong codeStart = ((meta.Flags & 1) != 0 ? 0x8000000UL : 0x200000UL) + CodeStartOffset;
+            bool is64BitApp = (meta.Flags & 1) != 0;
+            NceMemoryManager preReservedNceMemory = null;
+
+            NceConfig.ResetTelemetry("Preparing");
+
+            if (is64BitApp &&
+                (device.Configuration.EnableNce || NceConfig.EnableNce) &&
+                !device.Configuration.EnableGdbStub &&
+                NceDarwinSupport.IsPlatformEligible)
+            {
+                if (NceDarwinSupport.EnsureInitialized(out string initReason) &&
+                    NceMemoryManager.TryCreate(context.Memory, 1UL << 39, null, out preReservedNceMemory, out string allocReason))
+                {
+                    Logger.Info?.Print(LogClass.Loader,
+                        $"MeloSX NCE reserved 1:1 direct VA window [0x{preReservedNceMemory.GuestRegionStart:X16}..0x{preReservedNceMemory.GuestRegionEnd:X16}).");
+                }
+                else
+                {
+                    string reason = !string.IsNullOrEmpty(initReason) ? initReason : "Failed to reserve direct VA window";
+                    Logger.Warning?.Print(LogClass.Loader, $"MeloSX NCE pre-reservation unavailable ({reason}); using LightningJIT.");
+                    NceConfig.MarkFallback(reason);
+                }
+            }
+            else if (!is64BitApp && (device.Configuration.EnableNce || NceConfig.EnableNce))
+            {
+                NceConfig.MarkFallback("32-bit Switch title requires JIT");
+            }
+
+            ulong codeStart = preReservedNceMemory != null
+                ? preReservedNceMemory.GuestRegionStart
+                : (is64BitApp ? 0x8000000UL : 0x200000UL) + CodeStartOffset;
             uint codeSize = 0;
 
             string[] buildIds = new string[executables.Length];
@@ -348,6 +379,7 @@ namespace Ryujinx.HLE.Loaders.Processes
             {
                 Logger.Error?.Print(LogClass.Loader, "Process initialization failed setting resource limit values.");
 
+                preReservedNceMemory?.DecrementReferenceCount();
                 return ProcessResult.Failed;
             }
 
@@ -359,6 +391,7 @@ namespace Ryujinx.HLE.Loaders.Processes
             {
                 Logger.Error?.Print(LogClass.Loader, "Process initialization failed due to invalid ACID flags.");
 
+                preReservedNceMemory?.DecrementReferenceCount();
                 return ProcessResult.Failed;
             }
 
@@ -381,7 +414,8 @@ namespace Ryujinx.HLE.Loaders.Processes
                 diskCacheEnabled,
                 diskCacheSelector,
                 codeStart,
-                codeSize);
+                codeSize,
+                preReservedNceMemory);
 
             result = process.Initialize(
                 creationInfo,
@@ -504,7 +538,22 @@ namespace Ryujinx.HLE.Loaders.Processes
                 return result;
             }
 
-            return SetProcessMemoryPermission(dataStart, end - dataStart, KMemoryPermission.ReadAndWrite);
+            result = SetProcessMemoryPermission(dataStart, end - dataStart, KMemoryPermission.ReadAndWrite);
+            if (result != Result.Success)
+            {
+                return result;
+            }
+
+            if (process.Context is IArmProcessContext armContext && process.CpuMemory is NceMemoryManager)
+            {
+                if (!armContext.PatchExecutableSegment(textStart, (ulong)image.Text.Length, dataStart))
+                {
+                    Logger.Error?.Print(LogClass.Loader, $"MeloSX NCE failed to patch executable segment at 0x{textStart:X16}.");
+                    return KernelResult.InvalidMemState;
+                }
+            }
+
+            return Result.Success;
         }
     }
 }

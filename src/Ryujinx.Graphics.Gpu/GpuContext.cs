@@ -339,10 +339,15 @@ namespace Ryujinx.Graphics.Gpu
 
         private const ulong TrimMiB = 1024 * 1024;
         private const ulong ComfortableHeadroomBytes = 768 * TrimMiB;
+        private const ulong LowMemComfortableHeadroomBytes = 448 * TrimMiB;
         private const ulong CriticalHeadroomBytes = 256 * TrimMiB;
+        private const ulong LowMemCriticalHeadroomBytes = 192 * TrimMiB;
         private const long MinimumTrimIntervalMs = 2000;
+        private const long CriticalTrimIntervalMs = 500;
+        private const long CriticalGcIntervalMs = 5000;
 
         private long _lastTrimTimestamp;
+        private long _lastCriticalGcTimestamp;
 
         /// <summary>
         /// Evicts GPU resource caches in response to host memory pressure, in proportion to what
@@ -356,11 +361,14 @@ namespace Ryujinx.Graphics.Gpu
                 return;
             }
 
+            bool lowMem = HostMemoryBudget.IsLowMemoryDevice;
+            ulong comfortableHeadroom = lowMem ? LowMemComfortableHeadroomBytes : ComfortableHeadroomBytes;
+            ulong criticalHeadroom = lowMem ? LowMemCriticalHeadroomBytes : CriticalHeadroomBytes;
             ulong available = HostMemoryBudget.AvailableBytes;
 
             if (available != 0)
             {
-                if (available >= ComfortableHeadroomBytes)
+                if (available >= comfortableHeadroom)
                 {
                     Logger.Debug?.Print(LogClass.Gpu,
                         $"Ignoring {level} host memory pressure with {available / TrimMiB} MiB still available to this process");
@@ -368,15 +376,16 @@ namespace Ryujinx.Graphics.Gpu
                     return;
                 }
 
-                if (available <= CriticalHeadroomBytes)
+                if (available <= criticalHeadroom)
                 {
                     level = MemoryPressureLevel.Critical;
                 }
             }
 
             long now = Environment.TickCount64;
+            long minInterval = level == MemoryPressureLevel.Critical ? CriticalTrimIntervalMs : MinimumTrimIntervalMs;
 
-            if (_lastTrimTimestamp != 0 && now - _lastTrimTimestamp < MinimumTrimIntervalMs)
+            if (_lastTrimTimestamp != 0 && now - _lastTrimTimestamp < minInterval)
             {
                 return;
             }
@@ -389,6 +398,13 @@ namespace Ryujinx.Graphics.Gpu
             {
                 evicted += physicalMemory.TextureCache.Trim(level);
                 evicted += physicalMemory.BufferCache.Trim(level);
+            }
+
+            if (level == MemoryPressureLevel.Critical &&
+                (_lastCriticalGcTimestamp == 0 || now - _lastCriticalGcTimestamp >= CriticalGcIntervalMs))
+            {
+                _lastCriticalGcTimestamp = now;
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
             }
 
             if (evicted == 0)

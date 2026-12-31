@@ -13,6 +13,7 @@ using Ryujinx.Common.Logging.Targets;
 using Ryujinx.Common.SystemInterop;
 using Ryujinx.Common.Utilities;
 using Ryujinx.Cpu;
+using Ryujinx.Cpu.Nce;
 using Ryujinx.Graphics.GAL;
 using Ryujinx.Graphics.GAL.Multithreading;
 using Ryujinx.Graphics.Gpu;
@@ -21,6 +22,7 @@ using Ryujinx.Graphics.OpenGL;
 using Ryujinx.Graphics.Vulkan;
 using Ryujinx.Graphics.Vulkan.MoltenVK;
 using Ryujinx.HLE;
+using Ryujinx.Memory;
 using Ryujinx.HLE.FileSystem;
 using Ryujinx.HLE.HOS;
 using Ryujinx.HLE.HOS.Services.Account.Acc;
@@ -909,16 +911,52 @@ namespace Ryujinx.Library
             _accountManager = new AccountManager(_libHacHorizonManager.RyujinxClient, option.UserProfile);
             _userChannelPersistence = new UserChannelPersistence();
 
+            // MeloSX: Configure 4GB/A12 Low-RAM survival profile, ARM64 NCE, and Google TPU-inspired GPU offload mode.
+            HostMemoryBudget.LowMemoryModeOverride = option.EnableLowMemorySurvival ? true : null;
+            bool isLowMemory = HostMemoryBudget.IsLowMemoryDevice;
+            MemoryReclaim.ApplyLowMemoryProfile(isLowMemory);
+            ulong refreshedBudget = HostMemoryBudget.RefreshTotalBytes();
+
+            NceConfig.EnableNce = option.EnableNce;
+            NceConfig.ResetTelemetry(option.EnableNce ? "Enabled (awaiting 64-bit guest)" : "Disabled");
+
+            TpuModeLevel tpuLevel = option.TpuModeLevel switch
+            {
+                1 => TpuModeLevel.Balanced,
+                2 => TpuModeLevel.Ultra,
+                _ => TpuModeLevel.Off,
+            };
+            TpuOffloadBackend tpuBackend = option.TpuOffloadBackend switch
+            {
+                1 => TpuOffloadBackend.CpuSystolicVImage,
+                2 => TpuOffloadBackend.NeuralMpsFp16,
+                _ => TpuOffloadBackend.Auto,
+            };
+
+            TpuConfig.Level = tpuLevel;
+            TpuConfig.Backend = tpuBackend;
+
+            TpuEffectiveProfile tpuProfile = TpuConfig.ResolveProfile(
+                tpuLevel,
+                option.ResScale,
+                option.MaxAnisotropy,
+                option.EnableTextureRecompression);
+
+            float sharpen = float.IsFinite(option.TpuSharpenStrength) && option.TpuSharpenStrength >= 0f
+                ? option.TpuSharpenStrength
+                : tpuProfile.UpscaleSharpenStrength;
+            TpuConfig.SharpenStrength = sharpen;
+
             GraphicsConfig.EnableMacroJit = false;
             GraphicsConfig.EnableShaderCache = !option.DisableShaderCache;
             GraphicsConfig.EnableAsyncShaderCompilation = option.EnableAsyncShaderCompilation;
-            GraphicsConfig.EnableTextureRecompression = option.EnableTextureRecompression;
-            GraphicsConfig.ResScale = option.ResScale;
-            GraphicsConfig.MaxAnisotropy = option.MaxAnisotropy;
+            GraphicsConfig.EnableTextureRecompression = tpuProfile.ForceTextureRecompression || option.EnableTextureRecompression;
+            GraphicsConfig.ResScale = tpuProfile.EffectiveResScale;
+            GraphicsConfig.MaxAnisotropy = tpuProfile.EffectiveMaxAnisotropy;
             GraphicsConfig.ShadersDumpPath = option.GraphicsShadersDumpPath;
             GraphicsConfig.EnableMacroHLE = !option.DisableMacroHLE;
             GraphicsConfig.EnableColorSpacePassthrough = true;
-            GraphicsConfig.EnableHostMemoryBudgetTracking = option.EnableHostMemoryBudgetTracking;
+            GraphicsConfig.EnableHostMemoryBudgetTracking = option.EnableHostMemoryBudgetTracking || isLowMemory;
 
             EnsureKeyboardFallback();
 
@@ -930,6 +968,14 @@ namespace Ryujinx.Library
             Logger.SetEnable(LogLevel.Trace, option.LoggingEnableTrace);
             Logger.SetEnable(LogLevel.Guest, !option.LoggingDisableGuest);
             Logger.SetEnable(LogLevel.AccessLog, option.LoggingEnableFsAccessLog);
+
+            Logger.Notice.Print(LogClass.Application,
+                $"MeloSX Engine: NCE={(option.EnableNce ? "ON" : "OFF")} | " +
+                $"TPU={tpuLevel} (Backend={tpuBackend}, Scale={tpuProfile.EffectiveResScale:0.00}x, " +
+                $"AF={tpuProfile.EffectiveMaxAnisotropy:0.0}, GPUFragmentSavings≈{tpuProfile.EstimatedFragmentSavingsPercent}%, " +
+                $"ShaderWorkers={tpuProfile.BackgroundShaderWorkers}, Sharpen={TpuConfig.SharpenStrength:0.00}) | " +
+                $"LowRAM={(isLowMemory ? "ON" : "OFF")} (PhysRAM={HostMemoryBudget.PhysicalRamBytes / (1024 * 1024)} MiB, " +
+                $"Budget={refreshedBudget / (1024 * 1024)} MiB)");
 
 
             AppDomain.CurrentDomain.UnhandledException += (sender, e) =>
@@ -1064,6 +1110,10 @@ namespace Ryujinx.Library
                 window
             );
 
+            configuration.EnableNce = options.EnableNce;
+            configuration.EnableTpuMode = TpuConfig.IsEnabled;
+            configuration.EnableLowMemorySurvival = HostMemoryBudget.IsLowMemoryDevice;
+
             return new Switch(configuration);
         }
         
@@ -1143,7 +1193,14 @@ namespace Ryujinx.Library
             _window.ExclusiveFullscreenWidth = options.ExclusiveFullscreenWidth;
             _window.ExclusiveFullscreenHeight = options.ExclusiveFullscreenHeight;
             _window.AntiAliasing = options.AntiAliasing;
-            _window.ScalingFilter = options.ScalingFilter;
+            ScalingFilter effectiveScalingFilter = options.ScalingFilter;
+            if (TpuConfig.IsEnabled &&
+                effectiveScalingFilter != ScalingFilter.TpuOffload &&
+                effectiveScalingFilter != ScalingFilter.Fsr)
+            {
+                effectiveScalingFilter = ScalingFilter.TpuOffload;
+            }
+            _window.ScalingFilter = effectiveScalingFilter;
             _window.ScalingFilterLevel = options.ScalingFilterLevel;
             _window.MetalFxUpscaleFactor = options.MetalFxUpscaleFactor;
             renderer.Window?.SetColorSpacePassthrough(true);

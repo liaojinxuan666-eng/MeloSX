@@ -20,6 +20,8 @@
 
   <ItemGroup>
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
+    <RuntimeHostConfigurationOption Include="System.GC.HeapCount" Value="2" />
+    <RuntimeHostConfigurationOption Include="System.GC.HighMemoryPercent" Value="70" />
   </ItemGroup>
 
   <ItemGroup>

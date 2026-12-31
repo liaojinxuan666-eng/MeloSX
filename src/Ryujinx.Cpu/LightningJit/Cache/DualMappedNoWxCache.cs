@@ -12,7 +12,16 @@ namespace Ryujinx.Cpu.LightningJit.Cache
     class DualMappedNoWxCache : IDisposable
     {
         private const int CodeAlignment = 4; // Bytes.
-        private static readonly ulong SharedCacheSize = DualMappedJitAllocator.hasTXM ? (ulong)512 * 1024 * 1024 : 1024 * 1024 * 1024;
+        private static ulong ComputeSharedCacheSize()
+        {
+            if (HostMemoryBudget.IsLowMemoryDevice)
+            {
+                return 192UL * 1024 * 1024;
+            }
+
+            return DualMappedJitAllocator.hasTXM ? 512UL * 1024 * 1024 : 1024UL * 1024 * 1024;
+        }
+        private static readonly ulong SharedCacheSize = ComputeSharedCacheSize();
 
         private class MemoryCache : IDisposable
         {

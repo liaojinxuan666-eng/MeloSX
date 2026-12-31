@@ -1,5 +1,6 @@
 using ARMeilleure.Memory;
 using Ryujinx.Cpu;
+using Ryujinx.Cpu.Nce;
 using Ryujinx.Graphics.Gpu;
 using Ryujinx.HLE.HOS.Kernel.Process;
 using Ryujinx.Memory;
@@ -15,6 +16,8 @@ namespace Ryujinx.HLE.HOS
             ulong codeAddress,
             ulong codeSize,
             string cacheSelector);
+
+        bool PatchExecutableSegment(ulong textStart, ulong textSize, ulong dataStart = ulong.MaxValue);
     }
 
     class ArmProcessContext<T> : IArmProcessContext where T : class, IVirtualMemoryManagerTracked, IMemoryManager
@@ -73,6 +76,16 @@ namespace Ryujinx.HLE.HOS
         {
             _cpuContext.PrepareCodeRange(codeAddress, codeSize);
             return _cpuContext.LoadDiskCache(titleIdText, displayVersion, diskCacheEnabled, cacheSelector);
+        }
+
+        public bool PatchExecutableSegment(ulong textStart, ulong textSize, ulong dataStart = ulong.MaxValue)
+        {
+            if (_cpuContext is NceCpuContext nceContext)
+            {
+                return nceContext.PatchExecutableSegment(textStart, textSize, dataStart);
+            }
+
+            return true;
         }
 
         public void InvalidateCacheRegion(ulong address, ulong size)

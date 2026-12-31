@@ -8,6 +8,7 @@ namespace Ryujinx.Memory
 {
     /// <summary>
     /// Guest RAM that lives on another process's jetsam ledger.
+    /// MeloSX adds physical page discarding (MADV_FREE_REUSABLE) on free and aggressive free-range coalescing.
     /// </summary>
     [SupportedOSPlatform("ios")]
     public static unsafe class DonatedMemory
@@ -16,7 +17,6 @@ namespace Ryujinx.Memory
         {
             public ulong Offset { get; }
             public ulong Size { get; }
-
             public bool Dirty { get; }
 
             public ulong EndOffset => Offset + Size;
@@ -36,9 +36,11 @@ namespace Ryujinx.Memory
         private static nint _base;
         private static ulong _size;
         private static ulong _usedBytes;
+        private static ulong _reclaimedBytes;
         private static bool _exhaustionReported;
 
         private static ulong Granularity => MemoryBlock.GetPageSize();
+
         public static bool Available
         {
             get
@@ -72,11 +74,31 @@ namespace Ryujinx.Memory
             }
         }
 
+        public static ulong ReclaimedBytes
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _reclaimedBytes;
+                }
+            }
+        }
+
+        public static int FreeRangeCount
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _freeRanges.Count;
+                }
+            }
+        }
+
         /// <summary>
         /// Called by Swift once the donors are up and their memory is mapped.
         /// </summary>
-        /// <param name="baseAddress">Base of the contiguous donated region</param>
-        /// <param name="size">Size of the region in bytes</param>
         public static void Offer(nint baseAddress, ulong size)
         {
             lock (_lock)
@@ -110,6 +132,7 @@ namespace Ryujinx.Memory
             _base = nint.Zero;
             _size = 0;
             _usedBytes = 0;
+            _reclaimedBytes = 0;
             _exhaustionReported = false;
             _freeRanges.Clear();
             _liveAllocations.Clear();
@@ -118,9 +141,6 @@ namespace Ryujinx.Memory
         /// <summary>
         /// Takes a piece of the donated region to back a shared memory block.
         /// </summary>
-        /// <param name="size">Size the caller needs</param>
-        /// <param name="baseAddress">Base of the memory handed out</param>
-        /// <returns>True if the region had room and <paramref name="baseAddress"/> was set</returns>
         public static bool TryAllocate(ulong size, out nint baseAddress)
         {
             baseAddress = nint.Zero;
@@ -197,7 +217,8 @@ namespace Ryujinx.Memory
 
                 if (range.Dirty)
                 {
-                    NativeMemory.Clear((void *)baseAddress, (nuint)alignedSize);
+                    MemoryManagement.TryUndiscard(baseAddress, alignedSize);
+                    NativeMemory.Clear((void*)baseAddress, (nuint)alignedSize);
                 }
 
                 _liveAllocations[baseAddress] = alignedSize;
@@ -206,7 +227,6 @@ namespace Ryujinx.Memory
                 return true;
             }
         }
-
 
         public static bool Owns(nint address)
         {
@@ -226,7 +246,19 @@ namespace Ryujinx.Memory
                 }
 
                 _usedBytes -= size;
+                _exhaustionReported = false;
 
+                if (MemoryReclaim.GuestPhysicalEnabled && size >= Granularity)
+                {
+                    if (MemoryManagement.TryDiscard(address, size))
+                    {
+                        _reclaimedBytes += size;
+                        MemoryReclaim.AddGuestPhysicalBytes(size);
+                    }
+                }
+
+                // Keep dirty=true on Darwin because MADV_FREE_REUSABLE is advisory and may retain old bytes
+                // if the kernel did not reclaim the pages before reuse.
                 InsertFreeLocked((ulong)(address - _base), size, true);
 
                 return true;
@@ -244,22 +276,24 @@ namespace Ryujinx.Memory
 
             _freeRanges.Insert(index, new FreeRange(offset, size, dirty));
 
+            // Coalesce with right neighbor even when dirty flags differ so free memory never fragments.
             if (index + 1 < _freeRanges.Count &&
-                _freeRanges[index].EndOffset == _freeRanges[index + 1].Offset &&
-                _freeRanges[index + 1].Dirty == dirty)
+                _freeRanges[index].EndOffset == _freeRanges[index + 1].Offset)
             {
-                _freeRanges[index] = new FreeRange(offset, size + _freeRanges[index + 1].Size, dirty);
+                bool mergedDirty = _freeRanges[index].Dirty || _freeRanges[index + 1].Dirty;
+                _freeRanges[index] = new FreeRange(offset, size + _freeRanges[index + 1].Size, mergedDirty);
                 _freeRanges.RemoveAt(index + 1);
             }
 
+            // Coalesce with left neighbor.
             if (index > 0 &&
-                _freeRanges[index - 1].EndOffset == _freeRanges[index].Offset &&
-                _freeRanges[index - 1].Dirty == dirty)
+                _freeRanges[index - 1].EndOffset == _freeRanges[index].Offset)
             {
+                bool mergedDirty = _freeRanges[index - 1].Dirty || _freeRanges[index].Dirty;
                 _freeRanges[index - 1] = new FreeRange(
                     _freeRanges[index - 1].Offset,
                     _freeRanges[index - 1].Size + _freeRanges[index].Size,
-                    dirty);
+                    mergedDirty);
 
                 _freeRanges.RemoveAt(index);
             }

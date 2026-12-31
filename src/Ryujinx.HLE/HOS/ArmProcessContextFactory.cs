@@ -4,6 +4,7 @@ using Ryujinx.Cpu;
 using Ryujinx.Cpu.AppleHv;
 using Ryujinx.Cpu.Jit;
 using Ryujinx.Cpu.LightningJit;
+using Ryujinx.Cpu.Nce;
 using Ryujinx.Graphics.Gpu;
 using Ryujinx.HLE.HOS.Kernel;
 using Ryujinx.HLE.HOS.Kernel.Process;
@@ -23,6 +24,7 @@ namespace Ryujinx.HLE.HOS
         private readonly string _diskCacheSelector;
         private readonly ulong _codeAddress;
         private readonly ulong _codeSize;
+        private NceMemoryManager _preReservedNceMemory;
 
         public IDiskCacheLoadState DiskCacheLoadState { get; private set; }
 
@@ -34,7 +36,8 @@ namespace Ryujinx.HLE.HOS
             bool diskCacheEnabled,
             string diskCacheSelector,
             ulong codeAddress,
-            ulong codeSize)
+            ulong codeSize,
+            NceMemoryManager preReservedNceMemory = null)
         {
             _tickSource = tickSource;
             _gpu = gpu;
@@ -44,13 +47,49 @@ namespace Ryujinx.HLE.HOS
             _diskCacheSelector = diskCacheSelector;
             _codeAddress = codeAddress;
             _codeSize = codeSize;
+            _preReservedNceMemory = preReservedNceMemory;
         }
 
         public IProcessContext Create(KernelContext context, ulong pid, ulong addressSpaceSize, InvalidAccessHandler invalidAccessHandler, bool for64Bit)
         {
-            IArmProcessContext processContext;
+            IArmProcessContext processContext = null;
 
             bool isArm64Host = RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+
+            if ((context.Device.Configuration.EnableNce || NceConfig.EnableNce) &&
+                isArm64Host &&
+                for64Bit &&
+                !context.Device.Configuration.EnableGdbStub &&
+                _preReservedNceMemory != null)
+            {
+                NceMemoryManager nceMemory = _preReservedNceMemory;
+                _preReservedNceMemory = null;
+
+                try
+                {
+                    NceEngine nceEngine = new();
+                    processContext = new ArmProcessContext<NceMemoryManager>(pid, nceEngine, _gpu, nceMemory, nceMemory.WindowEnd, for64Bit);
+                    Logger.Info?.Print(LogClass.Cpu, $"MeloSX NCE activated for PID {pid} (window 0x{nceMemory.WindowBase:X16}..0x{nceMemory.WindowEnd:X16}).");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning?.Print(LogClass.Cpu, $"MeloSX NCE activation failed ({ex.Message}); falling back to LightningJIT.");
+                    NceConfig.MarkFallback(ex.Message);
+                    nceMemory.DecrementReferenceCount();
+                    processContext = null;
+                }
+            }
+            else if (_preReservedNceMemory != null)
+            {
+                _preReservedNceMemory.DecrementReferenceCount();
+                _preReservedNceMemory = null;
+            }
+
+            if (processContext != null)
+            {
+                DiskCacheLoadState = processContext.Initialize(_titleIdText, _displayVersion, _diskCacheEnabled, _codeAddress, _codeSize, _diskCacheSelector ?? "default");
+                return processContext;
+            }
 
             if (OperatingSystem.IsMacOS() && isArm64Host && for64Bit && context.Device.Configuration.UseHypervisor)
             {

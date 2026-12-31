@@ -1,3 +1,4 @@
+using Ryujinx.Cpu.Nce;
 using Ryujinx.Horizon.Common;
 using Ryujinx.Memory;
 using Ryujinx.Memory.Range;
@@ -13,6 +14,20 @@ namespace Ryujinx.HLE.HOS.Kernel.Memory
         private readonly IVirtualMemoryManager _cpuMemory;
 
         protected override bool UsesPrivateAllocations => _cpuMemory.UsesPrivateAllocations;
+
+        protected override bool TryGetDirectAddressRange(out ulong start, out ulong end)
+        {
+            if (_cpuMemory is NceMemoryManager nceMemory)
+            {
+                start = nceMemory.GuestRegionStart;
+                end = nceMemory.GuestRegionEnd;
+                return true;
+            }
+
+            start = 0;
+            end = 0;
+            return false;
+        }
 
         public KPageTable(KernelContext context, IVirtualMemoryManager cpuMemory, ulong reservedAddressSpaceSize) : base(context, reservedAddressSpaceSize)
         {

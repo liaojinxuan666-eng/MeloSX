@@ -1,3 +1,4 @@
+using Ryujinx.Common.Configuration;
 using Silk.NET.Core.Loader;
 using Silk.NET.Vulkan;
 using System;
@@ -12,6 +13,7 @@ namespace Ryujinx.Graphics.Vulkan.MoltenVK
     {
         private const string VulkanLib = "libvulkan.dylib";
         private const uint MaxActiveMetalCommandBuffersPerQueue = 32;
+        private const uint TpuMaxActiveMetalCommandBuffersPerQueue = 64;
 
         [LibraryImport("libMoltenVK.dylib")]
         private static partial Result vkGetMoltenVKConfigurationMVK(nint unusedInstance, out MVKConfiguration config, in nint configSize);
@@ -32,7 +34,21 @@ namespace Ryujinx.Graphics.Vulkan.MoltenVK
             config.SemaphoreSupportStyle = MVKVkSemaphoreSupportStyle.MVK_CONFIG_VK_SEMAPHORE_SUPPORT_STYLE_SINGLE_QUEUE;
             config.SynchronousQueueSubmits = false;
             config.PresentWithCommandBuffer = true;
-            config.MaxActiveMetalCommandBuffersPerQueue = MaxActiveMetalCommandBuffersPerQueue;
+            config.MaxActiveMetalCommandBuffersPerQueue = TpuConfig.IsEnabled
+                ? TpuMaxActiveMetalCommandBuffersPerQueue
+                : MaxActiveMetalCommandBuffersPerQueue;
+
+            if (TpuConfig.IsEnabled)
+            {
+                // MeloSX TPU Dataflow profile: deterministic pre-encoded Metal command streaming,
+                // descriptor slab preallocation, command pooling, and MTLHeap suballocation to cut
+                // per-draw CPU/GPU overhead and unified-memory fragmentation on Apple A12+.
+                config.PrefillMetalCommandBuffers = true;
+                config.UseCommandPooling = true;
+                config.PreallocateDescriptors = true;
+                config.UseMTLHeap = true;
+                config.SemaphoreUseMTLFence = true;
+            }
 
             config.ResumeLostDevice = true;
 

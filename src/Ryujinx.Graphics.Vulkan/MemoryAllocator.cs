@@ -1,3 +1,5 @@
+using Ryujinx.Common.Configuration;
+using Ryujinx.Memory;
 using Silk.NET.Vulkan;
 using System;
 using System.Collections.Generic;
@@ -9,7 +11,6 @@ namespace Ryujinx.Graphics.Vulkan
     {
         private const ulong MaxDeviceMemoryUsageEstimate = 16UL * 1024 * 1024 * 1024;
         private const int MinimumPoolBlockSize = 4 * 1024 * 1024;
-        private const bool EnableSuballocationPooling = false;
 
         private readonly Vk _api;
         private readonly VulkanPhysicalDevice _physicalDevice;
@@ -27,9 +28,9 @@ namespace Ryujinx.Graphics.Vulkan
             int allocationLimitBlockSize = (int)Math.Min(
                 int.MaxValue,
                 MaxDeviceMemoryUsageEstimate / _physicalDevice.PhysicalDeviceProperties.Limits.MaxMemoryAllocationCount);
-            
-            
-            _poolBlockSize = EnableSuballocationPooling
+
+            bool enableSuballocationPooling = TpuConfig.IsEnabled || HostMemoryBudget.IsLowMemoryDevice;
+            _poolBlockSize = enableSuballocationPooling
                 ? Math.Max(MinimumPoolBlockSize, allocationLimitBlockSize)
                 : allocationLimitBlockSize;
             _lock = new(LockRecursionPolicy.NoRecursion);

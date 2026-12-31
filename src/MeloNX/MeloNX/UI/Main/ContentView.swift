@@ -156,8 +156,8 @@ struct ContentView: View {
                 tabView
                     .alert(isPresented: .constant(ryujinxController.isRunning.hasCrashed())) {
                         Alert(
-                            title: Text("MeloNX Crashed!"),
-                            message: Text(LocalizedStringKey("MeloNX crashed with result: \(crashed)")),
+                            title: Text("MeloSX Crashed!"),
+                            message: Text(LocalizedStringKey("MeloSX crashed with result: \(crashed)")),
                             dismissButton: .cancel(Text("Cancel")) {
                                 ryujinxController.isRunning = .stopped
                             }

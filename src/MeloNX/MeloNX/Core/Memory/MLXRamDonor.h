@@ -74,6 +74,8 @@ void mlx_ram_donor_shutdown(void);
 
 void mlx_ram_donor_set_kill_after_mapping(bool enabled);
 
+void mlx_ram_donor_set_max_donors(uint32_t maxDonors);
+
 void mlx_ram_donor_kill_processes(void);
 
 #ifdef __cplusplus

@@ -361,6 +361,7 @@ namespace Ryujinx.Graphics.OpenGL
                     case ScalingFilter.Bilinear:
                     case ScalingFilter.Nearest:
                     case ScalingFilter.MetalFx:
+                    case ScalingFilter.TpuOffload:
                         _scalingFilter?.Dispose();
                         _scalingFilter = null;
                         _isLinear = _currentScalingFilter != ScalingFilter.Nearest;

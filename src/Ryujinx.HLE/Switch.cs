@@ -122,9 +122,18 @@ namespace Ryujinx.HLE
             }
         }
 
+        private uint _memoryPollFrameCounter;
+
         public void ProcessFrame()
         {
             MemoryPressureLevel pressure = MemoryPressureMonitor.ConsumePendingLevel();
+
+            if (pressure == MemoryPressureLevel.Normal &&
+                GraphicsConfig.EnableHostMemoryBudgetTracking &&
+                (++_memoryPollFrameCounter % 30) == 0)
+            {
+                pressure = HostMemoryBudget.EvaluateProactivePressure();
+            }
 
             if (pressure != MemoryPressureLevel.Normal)
             {

@@ -5,6 +5,9 @@ namespace Ryujinx.Memory
 {
     public static class MemoryReclaim
     {
+        private const ulong DefaultGuestPhysicalMinSize = 2UL * 1024 * 1024;
+        private const ulong LowMemoryGuestPhysicalMinSize = 256UL * 1024;
+
         private static long _guestPhysicalBytes;
         private static long _privateAllocatorBytes;
 
@@ -14,11 +17,11 @@ namespace Ryujinx.Memory
         public static bool GuestPhysicalEnabled { get; set; } = OperatingSystem.IsIOS();
 
         /// <summary>
-        /// Smallest DRAM range worth decommitting. Decommitting costs a couple of syscalls and
-        /// splits the host VM map, so small frees are not worth chasing - the guest page heap
-        /// reuses them soon enough anyway.
+        /// Smallest DRAM range worth decommitting. In MeloSX Low-RAM Survival Mode this drops to 256 KiB
+        /// so 4GB devices hand freed assets back to iOS much faster.
         /// </summary>
-        public static ulong GuestPhysicalMinimumSize { get; set; } = 2UL * 1024 * 1024;
+        public static ulong GuestPhysicalMinimumSize { get; set; } =
+            HostMemoryBudget.IsLowMemoryDevice ? LowMemoryGuestPhysicalMinSize : DefaultGuestPhysicalMinSize;
 
         /// <summary>
         /// Whether free ranges inside partially used private allocator blocks should be discarded.
@@ -26,9 +29,7 @@ namespace Ryujinx.Memory
         public static bool PrivateAllocatorEnabled { get; set; } = OperatingSystem.IsIOS();
 
         /// <summary>
-        /// Smallest private allocator range worth discarding. Defaults to a single host page:
-        /// private allocations are host page granular to begin with, and every one of them held is
-        /// real dirty memory, so there is little point holding out for a larger range.
+        /// Smallest private allocator range worth discarding. Defaults to a single host page.
         /// </summary>
         public static ulong PrivateAllocatorMinimumSize { get; set; } = MemoryBlock.GetPageSize();
 
@@ -41,6 +42,16 @@ namespace Ryujinx.Memory
         /// Total private allocator memory discarded since startup, in bytes.
         /// </summary>
         public static ulong PrivateAllocatorBytes => (ulong)Interlocked.Read(ref _privateAllocatorBytes);
+
+        /// <summary>
+        /// Applies MeloSX Low-RAM Survival reclaim granularity.
+        /// </summary>
+        public static void ApplyLowMemoryProfile(bool lowMemory)
+        {
+            GuestPhysicalEnabled = lowMemory || OperatingSystem.IsIOS();
+            PrivateAllocatorEnabled = lowMemory || OperatingSystem.IsIOS();
+            GuestPhysicalMinimumSize = lowMemory ? LowMemoryGuestPhysicalMinSize : DefaultGuestPhysicalMinSize;
+        }
 
         public static void AddGuestPhysicalBytes(ulong size)
         {

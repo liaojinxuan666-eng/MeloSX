@@ -13,7 +13,8 @@
 #import <xpc/xpc.h>
 
 
-#define MLX_DONOR_CHUNK_SIZE (256ull * 1024ull * 1024ull)
+#define MLX_DONOR_CHUNK_SIZE (64ull * 1024ull * 1024ull)
+#define MLX_DONOR_MIN_CHUNK_SIZE (16ull * 1024ull * 1024ull)
 
 #pragma mark Message keys
 

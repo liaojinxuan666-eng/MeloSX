@@ -38,6 +38,7 @@ namespace Ryujinx.Graphics.Vulkan
         private IPostProcessingEffect _effect;
         private IScalingFilter _scalingFilter;
         private MetalFxScalingFilter _metalFxScalingFilter;
+        private TpuUpscaleFilter _tpuUpscaleFilter;
         private bool _isLinear;
         private float _scalingFilterLevel;
         private float _metalFxUpscaleFactor = 2.0f;
@@ -437,7 +438,15 @@ namespace Ryujinx.Graphics.Vulkan
                 sourceRegion,
                 destinationRegion) == true;
 
-            if (metalFxPrepared)
+            bool tpuUpscalePrepared = !metalFxPrepared && _tpuUpscaleFilter?.Prepare(
+                view,
+                cbs,
+                swapchainImage,
+                _format,
+                sourceRegion,
+                destinationRegion) == true;
+
+            if (metalFxPrepared || tpuUpscalePrepared)
             {
                 ClearSwapchain(cbs.CommandBuffer, swapchainImage);
             }
@@ -494,13 +503,11 @@ namespace Ryujinx.Graphics.Vulkan
                 [PipelineStageFlags.AllCommandsBit],
                 [_renderFinishedSemaphores[semaphoreIndex]]);
 
-            if (metalFxPrepared)
+            if (metalFxPrepared || tpuUpscalePrepared)
             {
                 // MoltenVK processes queue submissions asynchronously. Wait for
-                // this presentation submission before the native Metal command
-                // buffer reads its input and writes the drawable. Keeping the wait
-                // local avoids forcing unrelated GPU and shader work to submit
-                // synchronously during game startup.
+                // this presentation submission before the native Metal/TPU offload
+                // reads its input and writes the drawable.
                 cbs.GetFence().Wait();
             }
 
@@ -526,6 +533,10 @@ namespace Ryujinx.Graphics.Vulkan
                 if (metalFxPrepared)
                 {
                     _metalFxScalingFilter.Encode();
+                }
+                else if (tpuUpscalePrepared)
+                {
+                    _tpuUpscaleFilter.Encode();
                 }
 
                 _gd.SwapchainApi.QueuePresent(_gd.Queue, in presentInfo);
@@ -608,10 +619,12 @@ namespace Ryujinx.Graphics.Vulkan
                         _scalingFilter?.Dispose();
                         _scalingFilter = null;
                         DisposeMetalFxScalingFilter();
+                        DisposeTpuUpscaleFilter();
                         _isLinear = _currentScalingFilter == ScalingFilter.Bilinear;
                         break;
                     case ScalingFilter.Fsr:
                         DisposeMetalFxScalingFilter();
+                        DisposeTpuUpscaleFilter();
                         if (_scalingFilter is not FsrScalingFilter)
                         {
                             _scalingFilter?.Dispose();
@@ -622,6 +635,7 @@ namespace Ryujinx.Graphics.Vulkan
                         break;
                     case ScalingFilter.Area:
                         DisposeMetalFxScalingFilter();
+                        DisposeTpuUpscaleFilter();
                         if (_scalingFilter is not AreaScalingFilter)
                         {
                             _scalingFilter?.Dispose();
@@ -632,8 +646,16 @@ namespace Ryujinx.Graphics.Vulkan
                     case ScalingFilter.MetalFx:
                         _scalingFilter?.Dispose();
                         _scalingFilter = null;
+                        DisposeTpuUpscaleFilter();
                         _metalFxScalingFilter ??= new MetalFxScalingFilter(_gd, _physicalDevice);
                         _metalFxScalingFilter.UpscaleFactor = _metalFxUpscaleFactor;
+                        _isLinear = true;
+                        break;
+                    case ScalingFilter.TpuOffload:
+                        _scalingFilter?.Dispose();
+                        _scalingFilter = null;
+                        DisposeMetalFxScalingFilter();
+                        _tpuUpscaleFilter ??= new TpuUpscaleFilter(_gd, _physicalDevice);
                         _isLinear = true;
                         break;
                 }
@@ -649,6 +671,17 @@ namespace Ryujinx.Graphics.Vulkan
 
             _metalFxScalingFilter.Dispose();
             _metalFxScalingFilter = null;
+        }
+
+        private void DisposeTpuUpscaleFilter()
+        {
+            if (_tpuUpscaleFilter == null)
+            {
+                return;
+            }
+
+            _tpuUpscaleFilter.Dispose();
+            _tpuUpscaleFilter = null;
         }
 
         public override void SetScalingFilterLevel(float level)
@@ -771,6 +804,7 @@ namespace Ryujinx.Graphics.Vulkan
                 _effect?.Dispose();
                 _scalingFilter?.Dispose();
                 _metalFxScalingFilter?.Dispose();
+                _tpuUpscaleFilter?.Dispose();
             }
         }
 

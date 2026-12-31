@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Ryujinx.Common.Configuration;
 using Silk.NET.Vulkan;
 
 namespace Ryujinx.Graphics.Vulkan
@@ -24,6 +25,11 @@ namespace Ryujinx.Graphics.Vulkan
 
         private static int GetBackgroundCompileThreadCount()
         {
+            if (TpuConfig.IsEnabled)
+            {
+                return Math.Clamp(Environment.ProcessorCount - 3, 2, 3);
+            }
+
             return Math.Max(1, Math.Min(2, Environment.ProcessorCount / 4));
         }
 

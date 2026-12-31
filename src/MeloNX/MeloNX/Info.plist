@@ -12,20 +12,20 @@
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleURLName</key>
-			<string>com.stossy11.MeloNX</string>
+			<string>com.liao.MeloSX</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>melonx</string>
+				<string>melosx</string>
 			</array>
 		</dict>
 		<dict>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleURLName</key>
-			<string>com.stossy11.MeloNX-code</string>
+			<string>com.liao.MeloSX-code</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>atariemulator</string>
+				<string>melosxcode</string>
 			</array>
 		</dict>
 	</array>

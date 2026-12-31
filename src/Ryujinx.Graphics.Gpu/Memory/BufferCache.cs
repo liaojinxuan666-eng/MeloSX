@@ -37,6 +37,8 @@ namespace Ryujinx.Graphics.Gpu.Memory
         private const ulong DefaultMaxCachedBufferBytes = 2 * GiB;
         private const ulong MinUnifiedBufferBytes = 256 * MiB;
         private const ulong MaxUnifiedBufferBytes = 768 * MiB;
+        private const ulong LowMemMinUnifiedBufferBytes = 64 * MiB;
+        private const ulong LowMemMaxUnifiedBufferBytes = 192 * MiB;
         private const int UnifiedMemoryDivisor = 16;
 
         /// <summary>
@@ -44,6 +46,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
         /// one. Smaller than the texture cache's share, which is the larger consumer of the two.
         /// </summary>
         private const int ConstrainedMemoryDivisor = 12;
+        private const int LowMemConstrainedDivisor = 14;
 
         private readonly GpuContext _context;
         private readonly PhysicalMemory _physicalMemory;
@@ -107,21 +110,23 @@ namespace Ryujinx.Graphics.Gpu.Memory
 
             if (isAppleUnifiedMemory)
             {
+                bool lowMem = HostMemoryBudget.IsLowMemoryDevice;
+                ulong minCap = lowMem ? LowMemMinUnifiedBufferBytes : MinUnifiedBufferBytes;
+                ulong maxCap = lowMem ? LowMemMaxUnifiedBufferBytes : MaxUnifiedBufferBytes;
+                int divisor = lowMem ? LowMemConstrainedDivisor : ConstrainedMemoryDivisor;
+
                 ulong? hostShare = GraphicsConfig.EnableHostMemoryBudgetTracking
-                    ? HostMemoryBudget.GetShare(
-                        ConstrainedMemoryDivisor,
-                        MinUnifiedBufferBytes,
-                        MaxUnifiedBufferBytes)
+                    ? HostMemoryBudget.GetShare(divisor, minCap, maxCap)
                     : null;
 
                 _maxCachedBufferBytes = hostShare ?? Math.Clamp(
                     cpuMemorySize / UnifiedMemoryDivisor,
-                    MinUnifiedBufferBytes,
-                    MaxUnifiedBufferBytes);
+                    minCap,
+                    maxCap);
 
                 basis = hostShare.HasValue
-                    ? $" (Apple unified memory, from {HostMemoryBudget.TotalBytes / MiB} MiB process budget)"
-                    : " (Apple unified memory, from guest memory size)";
+                    ? $" (Apple unified memory, from {HostMemoryBudget.TotalBytes / MiB} MiB process budget{(lowMem ? ", MeloSX low-RAM" : string.Empty)})"
+                    : $" (Apple unified memory, from guest memory size{(lowMem ? ", MeloSX low-RAM" : string.Empty)})";
             }
 
             _initialized = true;
@@ -184,14 +189,16 @@ namespace Ryujinx.Graphics.Gpu.Memory
                 return 0;
             }
             
+            bool lowMem = HostMemoryBudget.IsLowMemoryDevice;
             ulong target = level switch
             {
-                MemoryPressureLevel.Critical => _cachedBufferBytes / 2,
-                MemoryPressureLevel.Warning => _cachedBufferBytes - (_cachedBufferBytes / 4),
+                MemoryPressureLevel.Critical => lowMem ? (_cachedBufferBytes * 35) / 100 : _cachedBufferBytes / 2,
+                MemoryPressureLevel.Warning => lowMem ? (_cachedBufferBytes * 65) / 100 : _cachedBufferBytes - (_cachedBufferBytes / 4),
                 _ => _maxCachedBufferBytes,
             };
 
-            target = Math.Max(target, _maxCachedBufferBytes / TrimFloorDivisor);
+            ulong floor = lowMem ? Math.Min(16 * MiB, _maxCachedBufferBytes / TrimFloorDivisor) : _maxCachedBufferBytes / TrimFloorDivisor;
+            target = Math.Max(target, floor);
 
             if (target >= _cachedBufferBytes)
             {

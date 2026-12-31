@@ -36,6 +36,13 @@ namespace Ryujinx.HLE.HOS.Kernel.Memory
         protected readonly KernelContext Context;
         protected virtual bool UsesPrivateAllocations => false;
 
+        protected virtual bool TryGetDirectAddressRange(out ulong start, out ulong end)
+        {
+            start = 0;
+            end = 0;
+            return false;
+        }
+
         public ulong AddrSpaceStart { get; private set; }
         public ulong AddrSpaceEnd { get; private set; }
 
@@ -179,6 +186,28 @@ namespace Ryujinx.HLE.HOS.Kernel.Memory
 
             AliasRegionExtraSize = 0;
 
+            if (TryGetDirectAddressRange(out ulong directStart, out ulong directEnd) &&
+                (flags & ProcessCreationFlags.AddressSpaceMask) is ProcessCreationFlags.AddressSpace64Bit or ProcessCreationFlags.AddressSpace64BitDeprecated)
+            {
+                addrSpaceStart = directStart;
+                addrSpaceEnd = directEnd;
+                CodeRegionStart = BitUtils.AlignDown(address, RegionAlignment);
+                codeRegionSize = BitUtils.AlignUp(endAddr, RegionAlignment) - CodeRegionStart;
+                AslrRegionStart = directStart;
+                AslrRegionEnd = directEnd;
+                stackAndTlsIoStart = 0;
+                stackAndTlsIoEnd = 0;
+
+                ulong postCodeAvail = directEnd > (CodeRegionStart + codeRegionSize)
+                    ? directEnd - (CodeRegionStart + codeRegionSize)
+                    : 0;
+
+                heapRegion.Size = BitUtils.AlignDown((postCodeAvail * 50) / 100, RegionAlignment);
+                aliasRegion.Size = BitUtils.AlignDown((postCodeAvail * 25) / 100, RegionAlignment);
+                stackRegion.Size = BitUtils.AlignDown((postCodeAvail * 6) / 100, RegionAlignment);
+                tlsIoRegion.Size = BitUtils.AlignDown((postCodeAvail * 10) / 100, RegionAlignment);
+            }
+            else
             switch (flags & ProcessCreationFlags.AddressSpaceMask)
             {
                 case ProcessCreationFlags.AddressSpace32Bit:

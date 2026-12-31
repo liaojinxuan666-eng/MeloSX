@@ -317,6 +317,23 @@ namespace Ryujinx.Library
         [Option("ignore-missing-services", Required = false, Default = false, HelpText = "Enable ignoring missing services.")]
         public bool IgnoreMissingServices { get; set; }
 
+        // MeloSX Engine (NCE, TPU Offload & 4GB Survival)
+
+        [Option("enable-nce", Required = false, Default = true, HelpText = "Enables MeloSX ARM64 Native Code Execution (NCE) for 64-bit games on Apple Silicon.")]
+        public bool EnableNce { get; set; } = true;
+
+        [Option("enable-low-memory-survival", Required = false, Default = false, HelpText = "Forces MeloSX 4GB/A12 low-RAM survival profile and proactive jetsam trimming.")]
+        public bool EnableLowMemorySurvival { get; set; }
+
+        [Option("tpu-mode-level", Required = false, Default = 0, HelpText = "MeloSX TPU GPU offload mode (0=Off, 1=Balanced 0.67x, 2=Ultra 0.50x).")]
+        public int TpuModeLevel { get; set; }
+
+        [Option("tpu-offload-backend", Required = false, Default = 0, HelpText = "MeloSX TPU upscale backend (0=Auto, 1=CPU-AMX Systolic vImage, 2=MPS FP16).")]
+        public int TpuOffloadBackend { get; set; }
+
+        [Option("tpu-sharpen-strength", Required = false, Default = 0.35f, HelpText = "MeloSX TPU spatial edge-sharpening strength [0.0-1.0].")]
+        public float TpuSharpenStrength { get; set; } = 0.35f;
+
         // Values
 
         [Value(0, MetaName = "input", HelpText = "Input to load.", Required = true)]
@@ -466,6 +483,12 @@ namespace Ryujinx.Library
         public bool   ExpandRAM;
         public bool   IgnoreMissingServices;
 
+        public bool   EnableNce;
+        public bool   EnableLowMemorySurvival;
+        public int    TpuModeLevel;
+        public int    TpuOffloadBackend;
+        public float  TpuSharpenStrength;
+
         public byte*  InputPath;
     }
 
@@ -594,6 +617,12 @@ namespace Ryujinx.Library
 
                 ExpandRAM             = n->ExpandRAM,
                 IgnoreMissingServices = n->IgnoreMissingServices,
+
+                EnableNce               = n->EnableNce,
+                EnableLowMemorySurvival = n->EnableLowMemorySurvival,
+                TpuModeLevel            = n->TpuModeLevel,
+                TpuOffloadBackend       = n->TpuOffloadBackend,
+                TpuSharpenStrength      = n->TpuSharpenStrength,
 
                 InputPath = FromUtf8(n->InputPath),
             };
