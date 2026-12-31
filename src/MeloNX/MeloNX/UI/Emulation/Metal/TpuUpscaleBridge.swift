@@ -507,7 +507,7 @@ nonisolated private final class TpuUpscalePipelineState: @unchecked Sendable {
     }
 }
 
-nonisolated enum TpuUpscaleBridge {
+enum TpuUpscaleBridge {
     private static let probeCallback = "TpuUpscaleProbe"
     private static let configureCallback = "TpuUpscaleConfigure"
     private static let encodeCallback = "TpuUpscaleEncode"

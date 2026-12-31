@@ -25,10 +25,29 @@ jobs:
       - name: Checkout MeloSX
         uses: actions/checkout@v4
 
-      - name: Select Xcode & Inspect Environment
+      - name: Select Xcode 26 & Inspect Environment
         run: |
           echo "Available Xcode installations:"
           ls -d /Applications/Xcode*.app || true
+          XCODE_APP=""
+          for candidate in \
+            "/Applications/Xcode_26.3.app" \
+            "/Applications/Xcode_26.2.app" \
+            "/Applications/Xcode_26.1.app" \
+            "/Applications/Xcode_26.0.app"
+          do
+            if [ -d "$candidate" ]; then
+              XCODE_APP="$candidate"
+              break
+            fi
+          done
+          if [ -z "$XCODE_APP" ]; then
+            XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -n "$XCODE_APP" ]; then
+            echo "Selecting $XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
           xcode-select -p
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
